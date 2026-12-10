@@ -556,6 +556,12 @@ struct SignInView: View {
         guard let client = session.client else { return }
         // A picker address lists its users, as a Jellyfin server does.
         users = (try? await client.get("/Users/Public") as [PublicUser]) ?? []
+        // Signed in at the plain server address, which lists nobody: the profiles this session can
+        // switch to, as the web app's profile menu lists them, so switching needs no sign-in.
+        if users.isEmpty, session.asking, client.token != nil {
+            struct Switchable: Decodable { var user: PublicUser }
+            users = ((try? await client.get("/AIOStreams/Users") as [Switchable]) ?? []).map(\.user)
+        }
         quickConnectEnabled = (try? await client.get("/QuickConnect/Enabled") as Bool) ?? false
         loaded = true
         // Asked who's watching on an address that lists nobody (signed in at the plain server address):
