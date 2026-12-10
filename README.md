@@ -2,6 +2,8 @@
 
 An unofficial iPhone, iPad and Apple TV port of the [AIOStreams](https://github.com/Viren070/AIOStreams) app, playing through [AetherEngine](https://github.com/superuser404notfound/AetherEngine).
 
+Questions, help and release announcements: **[join the Discord](https://discord.gg/4VCWA3GnE)**.
+
 ### Apple TV
 
 <p>
@@ -33,7 +35,7 @@ An unofficial iPhone, iPad and Apple TV port of the [AIOStreams](https://github.
 
 The iPhone and iPad app resizes: Split View and Slide Over on iPad, and iPhone Duo's inner and outer displays and Split View. To use all of the Duo's inner display, it needs building with Xcode 27.1 or later: the workflow builds on GitHub's `xcode-27` runner image for that, and Run workflow can still choose `macos-26`.
 
-The screenshots come from Apple's simulators connected to a demo server with a made-up catalogue. Every title, poster and video in them is drawn by `tools/demo-server`. To retake them, run the **Screenshots** workflow from the Actions tab, or `scripts/screenshots.sh` on a Mac.
+The screenshots come from Apple's simulators connected to a demo server, `tools/demo-server`. Its catalogue is real films and shows that anyone may show: public domain classics and the Blender Foundation's Creative Commons open movies. Their artwork is credited in [`tools/demo-server/CREDITS.md`](tools/demo-server/CREDITS.md). To retake them, run the **Screenshots** workflow from the Actions tab, or `scripts/screenshots.sh` on a Mac.
 
 It follows the design of the official Android and desktop apps, which are a web view over a native player. Their source is public under AGPL-3.0, so this port builds from that source rather than from the APK.
 
@@ -74,10 +76,16 @@ The app's version comes from the release tags: a build of the commit tagged `v0.
 **AltStore and SideStore.** Add this source to get the iPhone and iPad app and its updates in the app:
 
 ```
-https://github.com/wizaarddlabs/aiostreams-ios/releases/latest/download/altstore.json
+https://raw.githubusercontent.com/wizaarddlabs/aiostreams-ios/altstore/altstore.json
 ```
 
-Each release attaches it, listing every release from v0.2.10 on. Apple TV isn't in it: neither installs on tvOS.
+It's kept on the `altstore` branch, updated once each release's IPAs are attached (each release also attaches it), listing every release from v0.2.10 on. Apple TV isn't in it: neither installs on tvOS.
+
+**Apple TV sideloaders (ATVLoadly, FlareStore).** Add this source for the Apple TV app, in the same format, listing every release's tvOS IPA:
+
+```
+https://raw.githubusercontent.com/wizaarddlabs/aiostreams-ios/altstore/altstore-tvos.json
+```
 
 The IPA is unsigned. Sign it when you install it with AltStore, SideStore, Sideloadly, or your own developer certificate. With a free Apple ID, apps expire after 7 days and must be refreshed.
 
@@ -101,7 +109,7 @@ To run it from Xcode instead, run `scripts/build-web.sh`, then `xcodegen generat
 
 tvOS has no WebKit, so the web app can't run there. The Apple TV app (`TV/`) is native SwiftUI instead. It talks to the server's Jellyfin API with the same requests the web app makes (`packages/web/src/lib/queries.ts`), and plays with the same AetherEngine. The engine handles the HDR and Dolby Vision display switching itself, following the Apple TV's Match Content setting.
 
-- **Connecting:** enter the server address from the configure page (Save & Install → Jellyfin apps → Connect). Sign in with Quick Connect (approve the code on the configure page), by picking a user, or with a name and password.
+- **Connecting:** enter the server address from the configure page (Save & Install → Jellyfin apps → Connect). Sign in with Quick Connect (approve the code on the configure page), by picking a user, or with a name and password. Add more servers from **Change server**: each keeps its own sign-in, and holding Select on a server's card signs out of it or removes it.
 - **Browsing:** Home has Continue Watching, Next Up and a row for each library. There's also search, library grids, and details pages with seasons and episodes.
 - **Skipping and the next episode:** intros, recaps, credits, previews and ads the server knows (its configuration's Skip intro and credits) get a skip button, or are skipped automatically, per Settings → Skipping and the next episode. Near the end, or at the credits, the next episode is offered with a countdown and plays on in the version that matches, asking "Are you still watching?" after a run of episodes. The settings are shared with the web app.
 - **Anime upscaling:** with Settings → Video → Anime upscaling on, anime up to 1080p plays through AetherEngine's line-art scaler (Anime4K). A title counts as anime when it, its season or its show has an AniList, Kitsu, MyAnimeList or AniDB id, as in the web app. On iPhone and iPad, the web app's own Anime upscaling setting drives the same scaler.

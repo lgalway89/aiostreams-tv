@@ -1,5 +1,193 @@
+diff --git a/packages/web/src/app/live-tv/_components/guide.tsx b/packages/web/src/app/live-tv/_components/guide.tsx
+index 9b72db668..409d55631 100644
+--- a/packages/web/src/app/live-tv/_components/guide.tsx
++++ b/packages/web/src/app/live-tv/_components/guide.tsx
+@@ -14,7 +14,10 @@ import { useOpenItemMenu } from '@/components/media/item-menu';
+ 
+ const ROW = 64;
+ const RULER = 32;
+-const CHANNEL_COLUMN = 264;
++/** A phone, where the iOS app shows the guide too: channels by number and logo only. */
++export const COMPACT_GUIDE =
++  typeof screen !== 'undefined' && Math.min(screen.width, screen.height) < 600;
++const CHANNEL_COLUMN = COMPACT_GUIDE ? 112 : 264;
+ const PX_PER_MINUTE = 5;
+ const MINUTE = 60_000;
+ const DAY = 24 * 60 * MINUTE;
+@@ -59,7 +62,9 @@ export function GuidePlaceholder({ className }: { className?: string }) {
+           >
+             <span className="w-8 flex-none" />
+             <div className="h-10 w-16 flex-none rounded-md bg-white/5" />
+-            <div className="h-3 flex-1 rounded-full bg-white/5" />
++            {!COMPACT_GUIDE && (
++              <div className="h-3 flex-1 rounded-full bg-white/5" />
++            )}
+           </div>
+           {PLACEHOLDER_ROWS[i % PLACEHOLDER_ROWS.length].map((length, j) => (
+             <div
+@@ -500,7 +505,12 @@ const GuideRow = React.memo(function GuideRow({
+                 <span className="absolute end-1 top-1 size-2 rounded-full bg-brand-500" />
+               )}
+             </div>
+-            <span className="line-clamp-2 min-w-0 text-sm font-semibold leading-tight [overflow-wrap:anywhere]">
++            <span
++              className={cn(
++                'line-clamp-2 min-w-0 text-sm font-semibold leading-tight [overflow-wrap:anywhere]',
++                COMPACT_GUIDE && 'sr-only'
++              )}
++            >
+               {channel.Name}
+             </span>
+           </>
+diff --git a/packages/web/src/app/live-tv/page.tsx b/packages/web/src/app/live-tv/page.tsx
+index 037dfb691..75d04cb0b 100644
+--- a/packages/web/src/app/live-tv/page.tsx
++++ b/packages/web/src/app/live-tv/page.tsx
+@@ -36,6 +36,7 @@ import { lastVersions } from '@/lib/playback/sources';
+ import {
+   canPreview,
+   expandPlayback,
++  closePlayback,
+   playDocked,
+   titleOf,
+   usePlayback,
+@@ -55,6 +56,7 @@ import type { BaseItemDto } from '@/lib/jellyfin/types';
+ import { PAGE_TOP, PageHeader, PageMessage } from '@/components/shell/page';
+ import { fitsAsPills, PillTabs } from '@/components/pill-tabs';
+ import { Combobox } from '@aiostreams/ui/combobox';
++import { Button } from '@aiostreams/ui/button';
+ import { Select } from '@aiostreams/ui/select';
+ import { useVersionPicker } from '@/features/versions/version-picker';
+ import {
+@@ -67,7 +69,12 @@ import {
+   Preview,
+   ProgrammeDetails,
+ } from './_components/channel-details';
+-import { Guide, GuidePlaceholder, programmeAt } from './_components/guide';
++import {
++  COMPACT_GUIDE,
++  Guide,
++  GuidePlaceholder,
++  programmeAt,
++} from './_components/guide';
+ 
+ const WIDE = '(min-width: 1024px)';
+ const OWN_GROUPS = new Set([FAVOURITES, RECENT, ALL]);
+@@ -82,6 +89,9 @@ const DETAILS_DELAY_MS = 150;
+ /** The window less the bars around the page, so only the list scrolls. */
+ const PAGE_HEIGHT =
+   'h-[calc(100dvh-var(--nav-bar)-var(--mini-bar,0px)-var(--top-bar,0px))]';
++/** The guide's height on a phone: the screen below the bars. */
++const GUIDE_PHONE =
++  'flex-none h-[calc(100dvh-var(--nav-bar)-var(--mini-bar,0px)-var(--top-bar,0px)-1rem)]';
+ const PAGE = cn(
+   'relative z-[1] flex flex-col gap-4 px-4 lg:ps-0 lg:pe-10',
+   PAGE_TOP,
+@@ -168,6 +178,8 @@ export function LiveTvPage({
+   const docked = !!playback?.mini;
+   const playingId = docked ? playback.itemId : undefined;
+   const wide = useMediaQuery(WIDE);
++  // The iOS app offers the guide on phones too, where catch-up is played from.
++  const guideFits = wide || currentHost().name === 'ios-app';
+   const picker = useVersionPicker();
+ 
+   // The grid wants a wide screen, and is a TV's only once measured on one.
+@@ -182,7 +194,7 @@ export function LiveTvPage({
+     (view.data as { aiostreams?: { guide?: boolean } } | null | undefined)
+       ?.aiostreams?.guide === true ||
+     !!lineupStart.data?.pages[0]?.Items?.some((c) => c.CurrentProgram);
+-  const guide = wide && shownView === 'guide' && hasGuide;
++  const guide = guideFits && shownView === 'guide' && hasGuide;
+   const guideRange = useGuideRange().data;
+   const reminders = useReminders();
+   const reminded = React.useMemo(
+@@ -501,7 +513,7 @@ export function LiveTvPage({
+           value={group}
+           onChange={chooseGroup}
+         />
+-        {wide && hasGuide && (
++        {guideFits && hasGuide && (
+           <PillTabs
+             name="live-view"
+             options={[
+@@ -528,14 +540,18 @@ export function LiveTvPage({
+         ref={root}
+         data-ui="live-tv"
+         data-view="guide"
+-        className={PAGE}
++        // A phone scrolls the header away and gives the guide the screen.
++        className={cn(PAGE, COMPACT_GUIDE && '!h-auto')}
+         onKeyDown={onDigit}
+       >
+         {numberShown}
+         {header}
+         <div
+           data-ui="live-top"
+-          className="flex h-[min(34%,20rem)] flex-none gap-6"
++          className={cn(
++            'flex h-[min(34%,20rem)] flex-none gap-6',
++            COMPACT_GUIDE && 'hidden'
++          )}
+         >
+           {shown ? (
+             <ProgrammeDetails
+@@ -560,11 +576,20 @@ export function LiveTvPage({
+             className="h-full w-auto flex-none"
+           />
+         </div>
++        {COMPACT_GUIDE && docked && <PhoneNowPlaying />}
+         {loading ? (
+-          <GuidePlaceholder className="min-h-0 flex-1" />
++          <GuidePlaceholder
++            className={COMPACT_GUIDE ? GUIDE_PHONE : 'min-h-0 flex-1'}
++          />
+         ) : (
+           empty || (
+-            <div data-nav-start className="flex min-h-0 flex-1 flex-col pb-4">
++            <div
++              data-nav-start
++              className={cn(
++                'flex min-h-0 flex-col pb-4',
++                COMPACT_GUIDE ? GUIDE_PHONE : 'flex-1'
++              )}
++            >
+               <Guide
+                 className="min-h-0 flex-1"
+                 channels={channels}
+@@ -622,7 +647,7 @@ export function LiveTvPage({
+       {numberShown}
+       {header}
+       {!wide && docked && (
+-        <Preview playing onPress={expandPlayback} className="flex-none" />
++        <PhoneNowPlaying />
+       )}
+       <div className="flex min-h-0 flex-1 gap-8">
+         <div
+@@ -663,3 +688,22 @@ export function LiveTvPage({
+     </div>
+   );
+ }
++
++/**
++ * iOS app: on a phone, what plays docked in Live TV, small, with a way to stop it, as the
++ * page's own preview offers none and the mini player keeps away while the page holds it.
++ */
++function PhoneNowPlaying() {
++  return (
++    <div data-ui="live-now-playing" className="flex flex-none items-center gap-3">
++      <Preview playing onPress={expandPlayback} className="w-44 flex-none" />
++      <Button
++        intent="gray-outline"
++        className="ms-auto rounded-full"
++        onClick={() => closePlayback()}
++      >
++        {t`Close`}
++      </Button>
++    </div>
++  );
++}
 diff --git a/packages/web/src/app/settings/about.tsx b/packages/web/src/app/settings/about.tsx
-index e41938f9..d8ffaba2 100644
+index 0e7b0eac4..bc6db8e6a 100644
 --- a/packages/web/src/app/settings/about.tsx
 +++ b/packages/web/src/app/settings/about.tsx
 @@ -59,7 +59,11 @@ export function AboutSection() {
@@ -15,37 +203,550 @@ index e41938f9..d8ffaba2 100644
              shell.app,
            ],
            ...(shell.player && !shell.mpv
-diff --git a/packages/web/src/features/trailers/preview.tsx b/packages/web/src/features/trailers/preview.tsx
-index a2c187d4..69f04e8b 100644
---- a/packages/web/src/features/trailers/preview.tsx
-+++ b/packages/web/src/features/trailers/preview.tsx
-@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom';
- import { useReducedMotion } from 'motion/react';
- import { cn } from '@aiostreams/ui/core/styling';
- import { useSession } from '@/lib/jellyfin/session';
-+import { usePlaybackPrefs } from '@/lib/jellyfin/user-config';
- import { useItem } from '@/lib/jellyfin/queries';
+diff --git a/packages/web/src/app/settings/audio.tsx b/packages/web/src/app/settings/audio.tsx
+index 21efbfa60..aadf5289a 100644
+--- a/packages/web/src/app/settings/audio.tsx
++++ b/packages/web/src/app/settings/audio.tsx
+@@ -225,6 +225,7 @@ function AudioDeviceSelect() {
+ function SoundCard() {
+   const [boost, setBoost] = useSetting(settings.audio.dialogueBoost);
+   const [nightMode, setNightMode] = useSetting(settings.audio.nightMode);
++  const [binaural, setBinaural] = useSetting(settings.audio.binaural);
+   const [delay, setDelay] = useSetting(settings.audio.delayMs);
+   const delayLabel = audioDelayLabel(delay);
+   return (
+@@ -246,6 +247,15 @@ function SoundCard() {
+         value={nightMode}
+         onValueChange={setNightMode}
+       />
++      {currentHost().name === 'ios-app' && (
++        <Switch
++          side="right"
++          label={t`Binaural for headphones`}
++          help={t`Places 5.1, 7.1 and Atmos around you on any headphones instead of folding them to stereo. For headphones only, not speakers.`}
++          value={binaural}
++          onValueChange={setBinaural}
++        />
++      )}
+       <Slider
+         label={t`Delay: ${delayLabel}`}
+         help={t`Below zero plays the sound earlier, as for wireless headphones that lag behind the picture.`}
+diff --git a/packages/web/src/app/settings/downloads.tsx b/packages/web/src/app/settings/downloads.tsx
+index 15b81ad20..78a730508 100644
+--- a/packages/web/src/app/settings/downloads.tsx
++++ b/packages/web/src/app/settings/downloads.tsx
+@@ -100,7 +100,8 @@ export function DownloadsSection() {
+           onValueChange={setSubtitles}
+         />
+       )}
+-      {currentHost().name === 'android-app' && (
++      {/* The iOS app's queue keeps to Wi-Fi as Android's does, so it offers the switch too. */}
++      {['android-app', 'ios-app'].includes(currentHost().name) && (
+         <Switch
+           side="right"
+           label={t`Only on Wi-Fi`}
+diff --git a/packages/web/src/app/settings/theme.tsx b/packages/web/src/app/settings/theme.tsx
+index ef07f67d9..98f163eb5 100644
+--- a/packages/web/src/app/settings/theme.tsx
++++ b/packages/web/src/app/settings/theme.tsx
+@@ -22,7 +22,7 @@ import {
+   type ArtPage,
+   type GlassSurface,
+ } from '@/lib/settings';
+-import { canRefract } from '@/components/shell/glass-surface';
++import { offersLiquid } from '@/components/shell/glass-surface';
+ import { useServerInfo } from '@/lib/jellyfin/server-info';
  import { currentHost } from '@/lib/hosts';
- import { settings, useSetting, type TrailerSpot } from '@/lib/settings';
-@@ -441,12 +442,16 @@ function PlayedPreview({
-   const [fit] = useSetting(settings.video.fit);
-   // Without it, the app's player keeps the last style it was sent.
-   const [subtitleStyle] = useSetting(settings.subtitle.style);
-+  // The account's subtitle mode and languages, as the trailer page plays with: drawn once the
-+  // preview opens full screen, where it shows subtitles (iOS app).
-+  const { prefs } = usePlaybackPrefs();
-   const player = usePlayer(engines, {
-     client,
-     item,
-     url,
-     source,
-     subtitleStyle,
-+    prefs,
-     startMs: 0,
-     onEnded,
-     fit: full ? undefined : 'crop',
+ import { focusOn, keyboardFocus } from '@/lib/input';
+@@ -191,11 +191,11 @@ export function ThemeSection() {
+           options={[
+             { value: 'solid', label: t`Solid` },
+             { value: 'frosted', label: t`Frosted glass` },
+-            ...(canRefract
++            ...(offersLiquid()
+               ? [{ value: 'liquid', label: t`Liquid glass` }]
+               : []),
+           ]}
+-          value={surface === 'liquid' && !canRefract ? 'frosted' : surface}
++          value={surface === 'liquid' && !offersLiquid() ? 'frosted' : surface}
+           onValueChange={(value) => setSurface(value as GlassSurface)}
+         />
+         {artBackground.length > 0 && surface !== 'solid' && (
+diff --git a/packages/web/src/components/shell/glass-surface.tsx b/packages/web/src/components/shell/glass-surface.tsx
+index 577cebac7..2a19a7858 100644
+--- a/packages/web/src/components/shell/glass-surface.tsx
++++ b/packages/web/src/components/shell/glass-surface.tsx
+@@ -1,5 +1,6 @@
+ import React from 'react';
+ import { cn } from '@aiostreams/ui/core/styling';
++import { currentHost } from '@/lib/hosts';
+ import { settings, useSetting } from '@/lib/settings';
+ 
+ /** Only Chromium draws an SVG filter over what's behind an element. */
+@@ -8,6 +9,13 @@ export const canRefract =
+   CSS.supports('backdrop-filter', 'url(#a)') &&
+   /Chrome\//.test(navigator.userAgent);
+ 
++/**
++ * Where Liquid glass is offered: drawn in full where it can bend, and in the
++ * iOS app with its rim and clear tint, as WebKit draws no filter behind.
++ */
++export const offersLiquid = () =>
++  canRefract || currentHost().name === 'ios-app';
++
+ interface Lens {
+   start: string;
+   end: string;
+@@ -129,6 +137,20 @@ interface Shape {
+ const sameShape = (a: Shape, b: Shape) =>
+   a.width === b.width && a.height === b.height && a.radius === b.radius;
+ 
++/**
++ * Liquid glass where nothing behind can bend: clear, the page barely softened
++ * and a touch darker so labels stay readable, with no frost or grain.
++ */
++const CLEAR_GLASS: React.CSSProperties = {
++  backdropFilter: 'blur(1.5px) saturate(1.7) brightness(0.88)',
++  WebkitBackdropFilter: 'blur(1.5px) saturate(1.7) brightness(0.88)',
++  backgroundColor: 'rgb(255 255 255 / 0.03)',
++  backgroundImage:
++    'linear-gradient(to bottom, rgb(255 255 255 / 0.1), rgb(255 255 255 / 0) 45%)',
++  // Labels over a bright picture, as the system's own glass keeps them legible.
++  textShadow: '0 1px 3px rgb(0 0 0 / 0.55)',
++};
++
+ /**
+  * What a navigation bar sits on: the app's own background, or glass, frosted
+  * or with a bending rim where set and drawable.
+@@ -141,6 +163,7 @@ export function GlassSurface({
+ }: React.HTMLAttributes<HTMLDivElement>) {
+   const [look] = useSetting(settings.theme.glassSurface);
+   const liquid = look === 'liquid' && canRefract;
++  const rimOnly = look === 'liquid' && !canRefract && offersLiquid();
+   const ref = React.useRef<HTMLDivElement>(null);
+   const [shape, setShape] = React.useState<Shape>();
+   const id = `lens-${React.useId().replace(/[^\w-]/g, '')}`;
+@@ -178,10 +201,16 @@ export function GlassSurface({
+   return (
+     <div
+       ref={ref}
+-      data-surface={map ? 'liquid' : look === 'solid' ? 'solid' : 'frosted'}
++      data-surface={
++        map || rimOnly ? 'liquid' : look === 'solid' ? 'solid' : 'frosted'
++      }
+       className={cn('glass-surface', className)}
+       style={
+-        map ? { ...style, backdropFilter: `blur(2px) url(#${id})` } : style
++        map
++          ? { ...style, backdropFilter: `blur(2px) url(#${id})` }
++          : rimOnly
++            ? { ...style, ...CLEAR_GLASS }
++            : style
+       }
+       {...props}
+     >
+diff --git a/packages/web/src/components/shell/nav/mobile-nav.tsx b/packages/web/src/components/shell/nav/mobile-nav.tsx
+index 5c1e0bebf..c9295d0dc 100644
+--- a/packages/web/src/components/shell/nav/mobile-nav.tsx
++++ b/packages/web/src/components/shell/nav/mobile-nav.tsx
+@@ -6,6 +6,7 @@ import { GlassSurface } from '@/components/shell/glass-surface';
+ import { useScrollAway } from '@/components/shell/page-scroll';
+ import { NavTab, onBar, select } from './common';
+ import { AccountMenu, YouIcon } from './account';
++import { useNativeBar } from './native-bar';
+ 
+ export function MobileNav({
+   items,
+@@ -31,12 +32,14 @@ export function MobileNav({
+   );
+   const nav = React.useRef<HTMLElement>(null);
+   const [away, show] = useScrollAway(nav, true);
++  const native = useNativeBar(nav, named);
+   return (
+     <nav
+       ref={nav}
+       data-ui="mobile-nav"
+       data-names={named ? 'shown' : 'hidden'}
+       data-away={away || undefined}
++      data-native={native || undefined}
+       onFocus={show}
+       className={cn(
+         'pointer-events-none fixed inset-x-0 bottom-0 z-40 flex justify-center px-3 pb-[calc(0.25rem+env(safe-area-inset-bottom))] transition-transform duration-200 ease-out will-change-transform data-[away]:translate-y-full',
+diff --git a/packages/web/src/components/shell/nav/native-bar.ts b/packages/web/src/components/shell/nav/native-bar.ts
+new file mode 100644
+index 000000000..4b65fbcd9
+--- /dev/null
++++ b/packages/web/src/components/shell/nav/native-bar.ts
+@@ -0,0 +1,169 @@
++import React from 'react';
++import { appBridge } from '@/lib/hosts/shell/bridge';
++import { settings, useSetting } from '@/lib/settings';
++
++interface Rect {
++  x: number;
++  y: number;
++  width: number;
++  height: number;
++}
++
++const rectOf = (r: DOMRect): Rect => ({
++  x: Math.round(r.left * 10) / 10,
++  y: Math.round(r.top * 10) / 10,
++  width: Math.round(r.width * 10) / 10,
++  height: Math.round(r.height * 10) / 10,
++});
++
++const pictures = new Map<string, string | null>();
++
++/**
++ * The avatar as a small image the app can draw, since it may come from the
++ * page's own cache under an address only the page can read.
++ */
++function picture(tab: HTMLElement): string | null {
++  const img = tab.querySelector('img');
++  const src = img?.currentSrc || img?.src;
++  if (!img || !src || !img.complete || !img.naturalWidth) return null;
++  if (pictures.has(src)) return pictures.get(src) ?? null;
++  let made: string | null = null;
++  try {
++    const size = 96;
++    const canvas = document.createElement('canvas');
++    canvas.width = canvas.height = size;
++    const ctx = canvas.getContext('2d');
++    if (ctx) {
++      const scale = size / Math.min(img.naturalWidth, img.naturalHeight);
++      const w = img.naturalWidth * scale;
++      const h = img.naturalHeight * scale;
++      ctx.drawImage(img, (size - w) / 2, (size - h) / 2, w, h);
++      made = canvas.toDataURL('image/png');
++    }
++  } catch {
++    // A picture from another site without leave to read it: the initial instead.
++  }
++  pictures.set(src, made);
++  return made;
++}
++
++/** Whether the bar, or anything around it, is in the middle of an animation. */
++function moving(el: HTMLElement): boolean {
++  for (let at: Element | null = el; at; at = at.parentElement) {
++    if (at.getAnimations().some((a) => a.playState === 'running')) return true;
++  }
++  return false;
++}
++
++/**
++ * Whether the bar is drawn by the app (the iOS app, on a system with Liquid
++ * glass, with Liquid glass chosen), telling it while so where the bar and each
++ * of its tabs sit, what they say and which is current. The page's own bar stays
++ * where it is, unseen, so taps, menus and screen readers still reach it.
++ */
++export function useNativeBar(
++  nav: React.RefObject<HTMLElement | null>,
++  named: boolean
++): boolean {
++  const [look] = useSetting(settings.theme.glassSurface);
++  const on = look === 'liquid' && appBridge()?.nativeBar === true;
++  React.useEffect(() => {
++    const bridge = appBridge();
++    const el = nav.current;
++    if (!on || !bridge || !el) return;
++    let sent = '';
++    // Where the bar rests, kept while it's slid away below the screen.
++    let rest: Rect | null = null;
++    let frame = 0;
++    let settle = 0;
++    // What was last sent while the bar rested, sent again as it slides.
++    let last: Record<string, unknown> | null = null;
++    const send = (message: Record<string, unknown>) => {
++      const text = JSON.stringify(message);
++      if (text === sent) return;
++      sent = text;
++      bridge.send({ type: 'nav-bar', ...message });
++    };
++    const report = () => {
++      frame = 0;
++      const surface = el.querySelector<HTMLElement>('.glass-surface');
++      const away = el.dataset.away !== undefined;
++      // Sliding away or back, or moving with the page around it: where it rests
++      // is read once it stops, and the app slides its own meanwhile.
++      if (last && moving(el)) {
++        window.clearTimeout(settle);
++        settle = window.setTimeout(soon, 120);
++        return send({ ...last, away, covered: false });
++      }
++      const box = surface?.getBoundingClientRect();
++      if (!surface || !box || box.width === 0 || box.height === 0) {
++        return send({ shown: false });
++      }
++      if (!away) rest = rectOf(box);
++      if (!rest) return send({ shown: false });
++      const tabs = [
++        ...surface.querySelectorAll<HTMLElement>('button[data-name]'),
++      ].filter((tab) => tab.getClientRects().length > 0);
++      let covered = false;
++      const items = tabs.map((tab) => {
++        const r = tab.getBoundingClientRect();
++        if (!away) {
++          // Anything drawn over the bar, such as a sheet, hides the app's too.
++          const hit = document.elementFromPoint(
++            r.left + r.width / 2,
++            r.top + r.height / 2
++          );
++          if (!hit || !el.contains(hit)) covered = true;
++        }
++        const label = tab.querySelector(':scope > span:last-child');
++        return {
++          id: tab.dataset.name ?? '',
++          name: (label ?? tab).textContent?.trim() ?? '',
++          current: tab.getAttribute('aria-current') === 'page',
++          picture: tab.dataset.name === 'account' ? picture(tab) : null,
++          initial:
++            tab.querySelector('[data-ui="avatar"]')?.textContent?.trim() ||
++            null,
++          x: Math.round((r.left - box.left) * 10) / 10,
++          y: Math.round((r.top - box.top) * 10) / 10,
++          width: Math.round(r.width * 10) / 10,
++          height: Math.round(r.height * 10) / 10,
++        };
++      });
++      last = { shown: true, named, rect: rest, items };
++      send({ ...last, away, covered });
++    };
++    const soon = () => {
++      if (!frame) frame = requestAnimationFrame(report);
++    };
++    report();
++    const resized = new ResizeObserver(soon);
++    resized.observe(el);
++    const changed = new MutationObserver(soon);
++    changed.observe(el, {
++      subtree: true,
++      childList: true,
++      attributes: true,
++      characterData: true,
++    });
++    // Sheets and menus open in portals at the end of the page.
++    const portals = new MutationObserver(soon);
++    portals.observe(document.body, { childList: true });
++    window.addEventListener('resize', soon);
++    el.addEventListener('transitionend', soon);
++    // What covers the bar can change without a mutation the observers see.
++    const timer = window.setInterval(soon, 500);
++    return () => {
++      cancelAnimationFrame(frame);
++      window.clearTimeout(settle);
++      resized.disconnect();
++      changed.disconnect();
++      portals.disconnect();
++      window.removeEventListener('resize', soon);
++      el.removeEventListener('transitionend', soon);
++      window.clearInterval(timer);
++      bridge.send({ type: 'nav-bar', shown: false });
++    };
++  }, [on, named, nav]);
++  return on;
++}
+diff --git a/packages/web/src/components/shell/page-stack.tsx b/packages/web/src/components/shell/page-stack.tsx
+index 9c95cb32e..1c7414c58 100644
+--- a/packages/web/src/components/shell/page-stack.tsx
++++ b/packages/web/src/components/shell/page-stack.tsx
+@@ -42,6 +42,10 @@ let made = 0;
+ /** Each history entry's scroll and wash art as it was left, noted before the next page renders. */
+ const leftAt = new Map<string, { y: number; art?: string }>();
+ 
++/** The path of the page Back returns to, if one is kept. */
++let below: string | undefined;
++export const pageBelow = () => below;
++
+ const keyOf = (location: ParsedLocation) =>
+   location.state.__TSR_key ?? location.href;
+ 
+@@ -164,6 +168,9 @@ export function PageStack({
+   );
+   const open = stack.at(-1);
+   const back = stack.find((e) => e.index === (open?.index ?? 0) - 1);
++  React.useLayoutEffect(() => {
++    below = back?.pathname;
++  });
+   return stack.map((entry) => (
+     <StackPage
+       key={entry.id}
+diff --git a/packages/web/src/features/player/gestures.ts b/packages/web/src/features/player/gestures.ts
+index 93ef6fd16..18f43867c 100644
+--- a/packages/web/src/features/player/gestures.ts
++++ b/packages/web/src/features/player/gestures.ts
+@@ -19,6 +19,10 @@ const EDGE_PX = 24;
+ /** Swipes from this close to the top or bottom are the system's. */
+ const END_EDGE_PX = 40;
+ const PINCH_RATIO = 1.2;
++/** iOS: up and down set the levels only this far in from each side. */
++const LEVEL_ZONE = 0.3;
++/** iOS: a tap in the middle may wander this far and still be a tap. */
++const TAP_SLOP_PX = 32;
+ 
+ type Level = 'volume' | 'brightness';
+ 
+@@ -39,6 +43,8 @@ interface Press {
+   side: -1 | 1;
+   sideEdge: boolean;
+   endEdge: boolean;
++  /** Between the level zones, where up and down do nothing. */
++  middle: boolean;
+   kind: 'pending' | 'levels' | 'scrub' | 'held' | 'none';
+   swipe: Swipe | null;
+   /** Where the scrub started, past the move that made it one. */
+@@ -185,6 +191,10 @@ export function usePlayerGestures(gestures: Gestures) {
+       y: e.clientY,
+       side: e.clientX < r.left + r.width / 2 ? -1 : 1,
+       sideEdge: e.clientX - r.left < EDGE_PX || r.right - e.clientX < EDGE_PX,
++      middle:
++        currentHost().name === 'ios-app' &&
++        Math.abs(e.clientX - (r.left + r.width / 2)) <
++          r.width * (0.5 - LEVEL_ZONE),
+       endEdge:
+         e.clientY - r.top < END_EDGE_PX || r.bottom - e.clientY < END_EDGE_PX,
+       kind: 'pending',
+@@ -221,10 +231,13 @@ export function usePlayerGestures(gestures: Gestures) {
+     e.stopPropagation();
+     const dx = e.clientX - p.x;
+     const dy = e.clientY - p.y;
+-    if (p.kind === 'pending' && Math.hypot(dx, dy) > SWIPE_PX) {
++    const vertical = Math.abs(dy) > Math.abs(dx);
++    // The middle leaves taps room to wander, so they show the controls.
++    const slop = p.middle && vertical ? TAP_SLOP_PX : SWIPE_PX;
++    if (p.kind === 'pending' && Math.hypot(dx, dy) > slop) {
+       clearTimeout(p.timer);
+-      if (p.endEdge) p.kind = 'none';
+-      else if (Math.abs(dy) > Math.abs(dx)) {
++      if (p.endEdge || (p.middle && vertical)) p.kind = 'none';
++      else if (vertical) {
+         p.swipe = startSwipe(p.side, e.clientY, e.currentTarget.clientHeight);
+         p.kind = p.swipe ? 'levels' : 'none';
+       } else {
+diff --git a/packages/web/src/features/versions/version-picker.tsx b/packages/web/src/features/versions/version-picker.tsx
+index 6c161cca9..d5c8fc95c 100644
+--- a/packages/web/src/features/versions/version-picker.tsx
++++ b/packages/web/src/features/versions/version-picker.tsx
+@@ -30,6 +30,7 @@ import { currentHost } from '@/lib/hosts';
+ import { useRestoreFocus } from '@/lib/input';
+ import { airsLater, itemSubtitle, itemTitle, ticksToMs } from '@/lib/format';
+ import { itemPath, navigate, to } from '@/lib/paths';
++import { pageBelow } from '@/components/shell/page-stack';
+ import { settings, useSetting } from '@/lib/settings';
+ import type { BaseItemDto, PlaybackInfoResponse } from '@/lib/jellyfin/types';
+ import { type Request, Versions, focusSelf } from './version-list';
+@@ -118,7 +119,10 @@ export function PickOnArrival({
+       startMs: ticksToMs(item.data.UserData?.PlaybackPositionTicks),
+       playlist,
+     });
+-    navigate(itemPath(item.data), { replace: true });
++    const path = itemPath(item.data);
++    // From the player, over the same page: back to it, not a second copy of it.
++    if (pageBelow() === path.split('?')[0]) window.history.back();
++    else navigate(path, { replace: true });
+   }, [item.data, picker, playlist]);
+   return null;
+ }
+diff --git a/packages/web/src/lib/artwork/shrink.ts b/packages/web/src/lib/artwork/shrink.ts
+index e16a28a31..8e724dc94 100644
+--- a/packages/web/src/lib/artwork/shrink.ts
++++ b/packages/web/src/lib/artwork/shrink.ts
+@@ -16,7 +16,17 @@ export type Shrunk =
+ const fits = (entry: Drawn, width: number, height: number) =>
+   entry.width >= width && entry.height >= height && entry.width <= width * 1.5;
+ 
++/**
++ * iOS app: shrinking Home's artwork in workers ends WebKit's page process within a second of
++ * opening it, and the page reloads over and over (seen on iOS 27.2.1, and in Safari, while Brave,
++ * which keeps pages off OffscreenCanvas, loads it). Plain images there.
++ */
++const iosWebKit = /\b(?:iPhone|iPad|CPU) OS \d+_/.test(
++  typeof navigator === 'undefined' ? '' : navigator.userAgent
++);
++
+ export const canShrink =
++  !iosWebKit &&
+   typeof Worker === 'function' &&
+   typeof OffscreenCanvas === 'function' &&
+   typeof createImageBitmap === 'function';
+diff --git a/packages/web/src/lib/cache/store.ts b/packages/web/src/lib/cache/store.ts
+index 623fec500..42ee5b49e 100644
+--- a/packages/web/src/lib/cache/store.ts
++++ b/packages/web/src/lib/cache/store.ts
+@@ -37,6 +37,7 @@ type Body =
+   | { id: string; type: string; blob: Blob };
+ 
+ const NAME = 'aiostreams-web-cache';
++const STALL_MS = 4_000;
+ const ENTRIES = 'entries';
+ const BODIES = 'bodies';
+ /** Reads only move an entry up the eviction order this often. */
+@@ -48,6 +49,14 @@ let opening: Promise<IDBDatabase | null> | null = null;
+ /** Null where the engine refuses storage, as private windows can. */
+ function open(): Promise<IDBDatabase | null> {
+   opening ??= new Promise((resolve) => {
++    // iOS: WebKit's database can stop answering, which left the app waiting
++    // for good; past this it goes without the cache and asks again next time.
++    let late = false;
++    const timer = setTimeout(() => {
++      late = true;
++      opening = null;
++      resolve(null);
++    }, STALL_MS);
+     try {
+       const request = indexedDB.open(NAME, 1);
+       request.onupgradeneeded = () => {
+@@ -59,14 +68,20 @@ function open(): Promise<IDBDatabase | null> {
+       };
+       request.onsuccess = () => {
+         const db = request.result;
++        clearTimeout(timer);
++        if (late) return db.close();
+         db.onversionchange = () => {
+           db.close();
+           opening = null;
+         };
+         resolve(db);
+       };
+-      request.onerror = () => resolve(null);
++      request.onerror = () => {
++        clearTimeout(timer);
++        resolve(null);
++      };
+     } catch {
++      clearTimeout(timer);
+       resolve(null);
+     }
+   });
+@@ -113,7 +128,24 @@ function touch(entry: Entry | undefined) {
+   }, 2_000);
+ }
+ 
+-async function read(id: string): Promise<Body | null> {
++/** As `fetched`, but null where the database doesn't answer in time. */
++function read(id: string): Promise<Body | null> {
++  return new Promise((resolve, reject) => {
++    const timer = setTimeout(() => resolve(null), STALL_MS);
++    fetched(id).then(
++      (body) => {
++        clearTimeout(timer);
++        resolve(body);
++      },
++      (error) => {
++        clearTimeout(timer);
++        reject(error);
++      }
++    );
++  });
++}
++
++async function fetched(id: string): Promise<Body | null> {
+   const db = await open();
+   if (!db) return null;
+   const tx = db.transaction([ENTRIES, BODIES]);
 diff --git a/packages/web/src/lib/downloads/index.ts b/packages/web/src/lib/downloads/index.ts
-index c7d13569..6b991f63 100644
+index 025e86608..6397e93bc 100644
 --- a/packages/web/src/lib/downloads/index.ts
 +++ b/packages/web/src/lib/downloads/index.ts
 @@ -1,7 +1,11 @@
@@ -60,7 +761,7 @@ index c7d13569..6b991f63 100644
 +} from '@/lib/jellyfin/client';
  import { currentHost } from '@/lib/hosts';
  import { playableSources } from '@/lib/playback/sources';
- import { closePlayback, playbackNow } from '@/lib/playback/session';
+ import { closePlayback, playbackNow, titleOf } from '@/lib/playback/session';
 @@ -31,6 +35,32 @@ import {
  } from './store';
  import type { Download, DownloadsHost, HostEvent } from './types';
@@ -94,7 +795,7 @@ index c7d13569..6b991f63 100644
  export type { Download, DownloadState, DownloadsHost } from './types';
  export { useDownloadFolder, useDownloadList, useDownloadSpeeds } from './store';
  
-@@ -441,6 +471,7 @@ export function useDownloadRunner(paused: boolean): void {
+@@ -445,6 +475,7 @@ export function useDownloadRunner(paused: boolean): void {
    }, [paused, ready, host]);
  
    const resolve = useLatest(async (download: Download) => {
@@ -102,7 +803,7 @@ index c7d13569..6b991f63 100644
      try {
        const info = await requestPlaybackInfo(
          client,
-@@ -475,6 +506,12 @@ export function useDownloadRunner(paused: boolean): void {
+@@ -479,6 +510,12 @@ export function useDownloadRunner(paused: boolean): void {
          );
          return;
        }
@@ -116,10 +817,10 @@ index c7d13569..6b991f63 100644
          {
            id: download.id,
 diff --git a/packages/web/src/lib/hosts/shell/bridge.ts b/packages/web/src/lib/hosts/shell/bridge.ts
-index 39f60cb8..f18c1eb0 100644
+index 4de40bfe4..e1e799488 100644
 --- a/packages/web/src/lib/hosts/shell/bridge.ts
 +++ b/packages/web/src/lib/hosts/shell/bridge.ts
-@@ -188,7 +188,7 @@ export type MediaKey =
+@@ -218,7 +218,7 @@ export type MediaKey =
  interface ShellBridge {
    protocol: number;
    version: string;
@@ -128,8 +829,21 @@ index 39f60cb8..f18c1eb0 100644
    platform: string;
    /** The Android app on a TV. */
    tv?: boolean;
+@@ -234,6 +234,12 @@ interface ShellBridge {
+   usenet?: boolean;
+   /** The app's player opens video files on the device by their path. */
+   files?: boolean;
++  /**
++   * The iOS app draws the bottom bar as the system's Liquid glass where it's
++   * chosen, from what the page reports as `nav-bar`; the page's own bar stays,
++   * unseen, to be tapped.
++   */
++  nativeBar?: boolean;
+   /** The app sends a controller's buttons as `gamepad` messages. */
+   gamepadButtons?: boolean;
+   /** The system's 12- or 24-hour clock, where the app can tell. */
 diff --git a/packages/web/src/lib/hosts/shell/index.ts b/packages/web/src/lib/hosts/shell/index.ts
-index 0c2fe1b2..6de9d177 100644
+index 6910077b2..3fe54d0a0 100644
 --- a/packages/web/src/lib/hosts/shell/index.ts
 +++ b/packages/web/src/lib/hosts/shell/index.ts
 @@ -10,6 +10,7 @@ import type { Host } from '..';
@@ -138,9 +852,9 @@ index 0c2fe1b2..6de9d177 100644
  import { desktopHost, setupDesktop } from './desktop';
 +import { iosHost, setupIos } from './ios';
  import { playerSettings } from './player';
+ import { engineSettings } from './streams';
  import { onUpscalingChange } from '@/lib/playback/upscaling';
- 
-@@ -85,7 +86,11 @@ export function ShellSetup() {
+@@ -94,7 +95,11 @@ export function ShellSetup() {
      const unsubscribeSettings = onSettingsChange(apply);
      const unsubscribeUpscaling = onUpscalingChange(apply);
      const teardown =
@@ -153,7 +867,7 @@ index 0c2fe1b2..6de9d177 100644
      shell.send({ type: 'player-sync' });
      return () => {
        unsubscribeSettings();
-@@ -182,5 +187,6 @@ export function crashReportSeen(at: number): void {
+@@ -191,5 +196,6 @@ export function crashReportSeen(at: number): void {
  export function shellHost(): Host | null {
    const bridge = appBridge();
    if (bridge?.protocol !== 2) return null;
@@ -163,22 +877,27 @@ index 0c2fe1b2..6de9d177 100644
  }
 diff --git a/packages/web/src/lib/hosts/shell/ios.ts b/packages/web/src/lib/hosts/shell/ios.ts
 new file mode 100644
-index 00000000..d54fa59b
+index 000000000..b0b0e92ab
 --- /dev/null
 +++ b/packages/web/src/lib/hosts/shell/ios.ts
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,61 @@
 +import type { Host } from '..';
 +import { appBridge, ask } from './bridge';
 +import { appEngine } from './player';
++import { backGesture, backPressed } from './back-slide';
 +import { resolveYouTube } from './youtube';
 +import { shellDownloads } from './downloads';
++import { shellStreams } from './streams';
 +
 +let fullscreen = false;
 +
-+/** Follows the iOS app's full screen, which hides the status bar and turns to landscape. */
++/** Follows the iOS app's full screen, which hides the status bar and turns to landscape, and takes its back swipes. */
 +export function setupIos(): () => void {
 +  const unsubscribe = appBridge()?.subscribe((m) => {
 +    if (m.type === 'fullscreen') fullscreen = m.value;
++    // A swipe in from the screen's edge slides the page back, as on Android.
++    else if (m.type === 'back') backPressed();
++    else if (m.type === 'back-gesture') backGesture(m);
 +  });
 +  return () => unsubscribe?.();
 +}
@@ -189,10 +908,18 @@ index 00000000..d54fa59b
 +  device: () => ({ id: appBridge()?.deviceId, name: appBridge()?.device }),
 +  player: appEngine,
 +  // The stats overlay is the app's own, drawn over the video (player-stats-overlay).
-+  playerFeatures: ['audio', 'chapters', 'headers', 'upscaling', 'stats'],
++  // Picture in Picture is the app's own (AVKit's, over AetherEngine), which the P shortcut toggles.
++  playerFeatures: ['audio', 'chapters', 'headers', 'upscaling', 'stats', 'pictureInPicture'],
 +  resolveYouTube,
-+  // The app's queue, which keeps going in the background and while the page reloads.
-+  downloads: shellDownloads,
++  // Torrents and usenet releases, from AIOStreams' engine inside the app, as on Android.
++  get streams() {
++    const bridge = appBridge();
++    return bridge?.torrents || bridge?.usenet ? shellStreams : undefined;
++  },
++  // The app's queue, which keeps going in the background and while the page reloads. Its
++  // downloads run in the system's background sessions, which can't read the engine's loopback
++  // streams, so torrents and usenet releases stream but don't download.
++  downloads: { ...shellDownloads, torrents: false, usenet: false },
 +  // A tab of its own for the app's diagnostics, which Open shares from the system's share sheet.
 +  settings: {
 +    label: 'iOS app',
@@ -215,8 +942,45 @@ index 00000000..d54fa59b
 +      appBridge()?.send({ type: 'set-level', level: 'brightness', value: null }),
 +  },
 +};
+diff --git a/packages/web/src/lib/hosts/shell/player.ts b/packages/web/src/lib/hosts/shell/player.ts
+index 3d7083d57..3c3daecef 100644
+--- a/packages/web/src/lib/hosts/shell/player.ts
++++ b/packages/web/src/lib/hosts/shell/player.ts
+@@ -32,6 +32,7 @@ import {
+   type VideoFrame,
+ } from '@/lib/playback/engine';
+ import { audioCodes } from '@/lib/playback/track-picks';
++import { subtitleTypes } from '@/lib/subtitles/tracks';
+ import { currentHost } from '..';
+ import { appBridge, type AppTrack, type ShellMessage } from './bridge';
+ import { exoStats } from './exo-stats';
+@@ -140,10 +141,16 @@ export const appEngine: EngineFactory = (emit, { launched }) => {
+       url: played.url,
+       headers: live ? liveHeaders(played.headers) : played.headers,
+       startMs: played.startMs,
++      // The length, which an origin read straight through can't tell (iOS app).
++      durationMs: played.source.RunTimeTicks
++        ? played.source.RunTimeTicks / 10_000
++        : undefined,
+       live,
+       append,
+       audioLanguages: audioCodes(prefs, played.source),
+       subtitleLanguages: subtitleLanguages(prefs),
++      // The user's subtitle types in order, for subtitles the app picks itself (iOS app).
++      subtitleTypes: subtitleTypes(prefs),
+       // eslint-disable-next-line lingui/no-unlocalized-strings -- Jellyfin's name
+       subtitleMode: SUBTITLE_MODES[prefs.SubtitleMode ?? 'Default'],
+     });
+@@ -549,6 +556,7 @@ export function playerSettings() {
+     dolbyVision: video.dolbyVision.read(),
+     dialogueBoost: audio.dialogueBoost.read(),
+     nightMode: audio.nightMode.read(),
++    binaural: audio.binaural.read(),
+     ac3Encode: audio.ac3Encode.read(),
+     cacheMb: Number(settings.player.cacheSize.read()) || 0,
+     upscaling: upscalingOn(),
 diff --git a/packages/web/src/lib/jellyfin/client.ts b/packages/web/src/lib/jellyfin/client.ts
-index 03c7dded..030e75e5 100644
+index 03c7dded2..030e75e59 100644
 --- a/packages/web/src/lib/jellyfin/client.ts
 +++ b/packages/web/src/lib/jellyfin/client.ts
 @@ -28,6 +28,7 @@ function clientName(): string {
@@ -227,3 +991,458 @@ index 03c7dded..030e75e5 100644
    if (shell.platform !== 'android') return 'AIOStreams Desktop';
    return shell.tv ? 'AIOStreams Android TV' : 'AIOStreams Android';
  }
+diff --git a/packages/web/src/lib/party/playback.ts b/packages/web/src/lib/party/playback.ts
+index a44eb5108..6cfe8d108 100644
+--- a/packages/web/src/lib/party/playback.ts
++++ b/packages/web/src/lib/party/playback.ts
+@@ -1,6 +1,7 @@
+ import React from 'react';
+ import type { GroupCommand } from '@aiostreams/core';
+ import type { PlayerController, PlayerState } from '@/lib/playback/controller';
++import { currentHost } from '@/lib/hosts';
+ import { settings } from '@/lib/settings';
+ import { useLatest } from '@/hooks/use-latest';
+ import { party, positionAt, useParty, type Timeline } from './party';
+@@ -16,6 +17,14 @@ import { party, positionAt, useParty, type Timeline } from './party';
+ /** After a seek, the position settles before drift is measured again. */
+ const SETTLE_MS = 1_500;
+ const SEEK_COOLDOWN_MS = 2_000;
++/**
++ * The iOS app's player opens a jump into what isn't loaded yet in a few
++ * seconds. Learned only under 3 s, and then only a share at a time, such a
++ * jump left the lead at a fraction of it, so joining took several jumps there,
++ * each landing seconds behind. There, slower jumps are learned, and the first
++ * one whole.
++ */
++const slowSeeks = () => currentHost().name === 'ios-app';
+ /** A shorter stall costs only this member, who catches up after it. */
+ const BUFFER_AFTER_MS = 3_000;
+ const TICK_MS = 250;
+@@ -51,6 +60,7 @@ class Follower {
+   private lastSeekAt = -Infinity;
+   private seekStartedAt: number | null = null;
+   private seekLead = DEFAULT_LEAD_MS;
++  private leadLearned = false;
+   private scheduled: ReturnType<typeof setTimeout>[] = [];
+   private bufferTimer: ReturnType<typeof setTimeout> | undefined;
+   private reported: 'none' | 'buffer' | 'ready' = 'none';
+@@ -221,7 +231,14 @@ class Follower {
+       this.restart(this.player().playhead.positionMs, now);
+     if (this.seekStartedAt !== null && previous?.waiting && !state.waiting) {
+       const took = now - this.seekStartedAt;
+-      if (took < 3_000)
++      if (slowSeeks()) {
++        if (took < 8_000) {
++          this.seekLead = this.leadLearned
++            ? Math.round(this.seekLead * 0.7 + took * 0.3)
++            : Math.round(took);
++          this.leadLearned = true;
++        }
++      } else if (took < 3_000)
+         this.seekLead = Math.round(this.seekLead * 0.7 + took * 0.3);
+       this.seekStartedAt = null;
+     }
+diff --git a/packages/web/src/lib/settings/index.ts b/packages/web/src/lib/settings/index.ts
+index 937b14dc3..f8a9b4091 100644
+--- a/packages/web/src/lib/settings/index.ts
++++ b/packages/web/src/lib/settings/index.ts
+@@ -851,6 +851,8 @@ export const settings = {
+       undefined,
+       ['aiostreams-app-night-mode']
+     ),
++    /** iOS app: surround sound rendered for headphones rather than folded to stereo. */
++    binaural: device<boolean>('aiostreams-web-audio-binaural', false),
+     /** Positive plays the sound later than the picture. */
+     delayMs: device<number>(
+       'aiostreams-web-audio-delay',
+diff --git a/packages/web/src/locales/ar.po b/packages/web/src/locales/ar.po
+index 6623f1b37..a6bc513cf 100644
+--- a/packages/web/src/locales/ar.po
++++ b/packages/web/src/locales/ar.po
+@@ -6466,3 +6466,15 @@ msgstr "سجل مشاهدتك وإجمالياتها."
+ #: src/lib/playback/links.ts
+ msgid "YouTube video"
+ msgstr ""
++
++#: src/app/settings/audio.tsx
++msgid "Binaural for headphones"
++msgstr "صوت ثنائي الأذن للسماعات"
++
++#: src/app/settings/audio.tsx
++msgid "Places 5.1, 7.1 and Atmos around you on any headphones instead of folding them to stereo. For headphones only, not speakers."
++msgstr "يضع صوت 5.1 و7.1 وAtmos من حولك على أي سماعات بدلًا من دمجه إلى ستيريو. للسماعات فقط، وليس لمكبرات الصوت."
++
++#: src/app/settings/about.tsx
++msgid "iOS app"
++msgstr "تطبيق iOS"
+diff --git a/packages/web/src/locales/de.po b/packages/web/src/locales/de.po
+index 926e18d39..5232e7d95 100644
+--- a/packages/web/src/locales/de.po
++++ b/packages/web/src/locales/de.po
+@@ -6449,3 +6449,15 @@ msgstr "Dein Wiedergabeverlauf und deine Gesamtstatistiken."
+ #: src/lib/playback/links.ts
+ msgid "YouTube video"
+ msgstr ""
++
++#: src/app/settings/audio.tsx
++msgid "Binaural for headphones"
++msgstr "Binaural für Kopfhörer"
++
++#: src/app/settings/audio.tsx
++msgid "Places 5.1, 7.1 and Atmos around you on any headphones instead of folding them to stereo. For headphones only, not speakers."
++msgstr "Verteilt 5.1, 7.1 und Atmos auf beliebigen Kopfhörern rund um dich, statt sie zu Stereo zusammenzufassen. Nur für Kopfhörer, nicht für Lautsprecher."
++
++#: src/app/settings/about.tsx
++msgid "iOS app"
++msgstr "iOS-App"
+diff --git a/packages/web/src/locales/el.po b/packages/web/src/locales/el.po
+index 6f7eb9061..3d9d206cc 100644
+--- a/packages/web/src/locales/el.po
++++ b/packages/web/src/locales/el.po
+@@ -6391,3 +6391,15 @@ msgstr "Το ιστορικό παρακολούθησης και τα συνο
+ #: src/lib/playback/links.ts
+ msgid "YouTube video"
+ msgstr "Βίντεο YouTube"
++
++#: src/app/settings/audio.tsx
++msgid "Binaural for headphones"
++msgstr "Binaural για ακουστικά"
++
++#: src/app/settings/audio.tsx
++msgid "Places 5.1, 7.1 and Atmos around you on any headphones instead of folding them to stereo. For headphones only, not speakers."
++msgstr "Τοποθετεί τον ήχο 5.1, 7.1 και Atmos γύρω σας σε οποιαδήποτε ακουστικά αντί να τον συμπτύσσει σε στερεοφωνικό. Μόνο για ακουστικά, όχι για ηχεία."
++
++#: src/app/settings/about.tsx
++msgid "iOS app"
++msgstr "Εφαρμογή iOS"
+diff --git a/packages/web/src/locales/en-GB.po b/packages/web/src/locales/en-GB.po
+index 565b0956d..81c450666 100644
+--- a/packages/web/src/locales/en-GB.po
++++ b/packages/web/src/locales/en-GB.po
+@@ -6611,3 +6611,15 @@ msgstr "Your watch history and totals."
+ #: src/lib/playback/links.ts
+ msgid "YouTube video"
+ msgstr "YouTube video"
++
++#: src/app/settings/audio.tsx
++msgid "Binaural for headphones"
++msgstr "Binaural for headphones"
++
++#: src/app/settings/audio.tsx
++msgid "Places 5.1, 7.1 and Atmos around you on any headphones instead of folding them to stereo. For headphones only, not speakers."
++msgstr "Places 5.1, 7.1 and Atmos around you on any headphones instead of folding them to stereo. For headphones only, not speakers."
++
++#: src/app/settings/about.tsx
++msgid "iOS app"
++msgstr "iOS app"
+diff --git a/packages/web/src/locales/es.po b/packages/web/src/locales/es.po
+index 1c7b6c7fd..67f1b3457 100644
+--- a/packages/web/src/locales/es.po
++++ b/packages/web/src/locales/es.po
+@@ -6470,3 +6470,15 @@ msgstr "Tu historial de visualizaciones y totales."
+ #: src/lib/playback/links.ts
+ msgid "YouTube video"
+ msgstr ""
++
++#: src/app/settings/audio.tsx
++msgid "Binaural for headphones"
++msgstr "Binaural para auriculares"
++
++#: src/app/settings/audio.tsx
++msgid "Places 5.1, 7.1 and Atmos around you on any headphones instead of folding them to stereo. For headphones only, not speakers."
++msgstr "Coloca el sonido 5.1, 7.1 y Atmos a tu alrededor en cualquier auricular en lugar de reducirlo a estéreo. Solo para auriculares, no para altavoces."
++
++#: src/app/settings/about.tsx
++msgid "iOS app"
++msgstr "iOS app"
+diff --git a/packages/web/src/locales/fr.po b/packages/web/src/locales/fr.po
+index fdb5d07a3..2e0d7e4cc 100644
+--- a/packages/web/src/locales/fr.po
++++ b/packages/web/src/locales/fr.po
+@@ -6522,3 +6522,15 @@ msgstr "Votre historique de visionnage et totaux."
+ #: src/lib/playback/links.ts
+ msgid "YouTube video"
+ msgstr ""
++
++#: src/app/settings/audio.tsx
++msgid "Binaural for headphones"
++msgstr "Binaural pour casque"
++
++#: src/app/settings/audio.tsx
++msgid "Places 5.1, 7.1 and Atmos around you on any headphones instead of folding them to stereo. For headphones only, not speakers."
++msgstr "Place le son 5.1, 7.1 et Atmos autour de vous sur n’importe quel casque au lieu de le réduire en stéréo. Pour casque uniquement, pas pour enceintes."
++
++#: src/app/settings/about.tsx
++msgid "iOS app"
++msgstr "Application iOS"
+diff --git a/packages/web/src/locales/id.po b/packages/web/src/locales/id.po
+index d03949541..94dd427a5 100644
+--- a/packages/web/src/locales/id.po
++++ b/packages/web/src/locales/id.po
+@@ -6489,3 +6489,15 @@ msgstr "Riwayat tontonan dan total aktivitas menonton Anda."
+ #: src/lib/playback/links.ts
+ msgid "YouTube video"
+ msgstr ""
++
++#: src/app/settings/audio.tsx
++msgid "Binaural for headphones"
++msgstr "Binaural untuk headphone"
++
++#: src/app/settings/audio.tsx
++msgid "Places 5.1, 7.1 and Atmos around you on any headphones instead of folding them to stereo. For headphones only, not speakers."
++msgstr "Menempatkan suara 5.1, 7.1 dan Atmos di sekitar Anda di headphone apa pun alih-alih melipatnya ke stereo. Hanya untuk headphone, bukan speaker."
++
++#: src/app/settings/about.tsx
++msgid "iOS app"
++msgstr "Aplikasi iOS"
+diff --git a/packages/web/src/locales/it.po b/packages/web/src/locales/it.po
+index 4dd6c0c83..b9e184b85 100644
+--- a/packages/web/src/locales/it.po
++++ b/packages/web/src/locales/it.po
+@@ -6376,3 +6376,15 @@ msgstr "Cronologia di visione e totali."
+ #: src/lib/playback/links.ts
+ msgid "YouTube video"
+ msgstr "Video YouTube"
++
++#: src/app/settings/audio.tsx
++msgid "Binaural for headphones"
++msgstr "Binaurale per cuffie"
++
++#: src/app/settings/audio.tsx
++msgid "Places 5.1, 7.1 and Atmos around you on any headphones instead of folding them to stereo. For headphones only, not speakers."
++msgstr "Colloca l’audio 5.1, 7.1 e Atmos intorno a te su qualsiasi cuffia invece di ridurlo a stereo. Solo per cuffie, non per altoparlanti."
++
++#: src/app/settings/about.tsx
++msgid "iOS app"
++msgstr "App iOS"
+diff --git a/packages/web/src/locales/ms.po b/packages/web/src/locales/ms.po
+index 7f9f25dfc..83fa2bdd2 100644
+--- a/packages/web/src/locales/ms.po
++++ b/packages/web/src/locales/ms.po
+@@ -6383,3 +6383,15 @@ msgstr "Sejarah tontonan dan jumlah anda."
+ #: src/lib/playback/links.ts
+ msgid "YouTube video"
+ msgstr "Video YouTube"
++
++#: src/app/settings/audio.tsx
++msgid "Binaural for headphones"
++msgstr "Binaural untuk fon kepala"
++
++#: src/app/settings/audio.tsx
++msgid "Places 5.1, 7.1 and Atmos around you on any headphones instead of folding them to stereo. For headphones only, not speakers."
++msgstr "Meletakkan bunyi 5.1, 7.1 dan Atmos di sekeliling anda pada mana-mana fon kepala dan bukannya menggabungkannya kepada stereo. Untuk fon kepala sahaja, bukan pembesar suara."
++
++#: src/app/settings/about.tsx
++msgid "iOS app"
++msgstr "Aplikasi iOS"
+diff --git a/packages/web/src/locales/pl.po b/packages/web/src/locales/pl.po
+index ce9065f67..6ebd8464b 100644
+--- a/packages/web/src/locales/pl.po
++++ b/packages/web/src/locales/pl.po
+@@ -6439,3 +6439,15 @@ msgstr "Twoja historia oglądania i podsumowania."
+ #: src/lib/playback/links.ts
+ msgid "YouTube video"
+ msgstr ""
++
++#: src/app/settings/audio.tsx
++msgid "Binaural for headphones"
++msgstr "Dźwięk binauralny na słuchawki"
++
++#: src/app/settings/audio.tsx
++msgid "Places 5.1, 7.1 and Atmos around you on any headphones instead of folding them to stereo. For headphones only, not speakers."
++msgstr "Rozmieszcza dźwięk 5.1, 7.1 i Atmos wokół ciebie na dowolnych słuchawkach zamiast łączyć go do stereo. Tylko dla słuchawek, nie głośników."
++
++#: src/app/settings/about.tsx
++msgid "iOS app"
++msgstr "Aplikacja iOS"
+diff --git a/packages/web/src/locales/pt-BR.po b/packages/web/src/locales/pt-BR.po
+index f4f7af848..f6cd6647f 100644
+--- a/packages/web/src/locales/pt-BR.po
++++ b/packages/web/src/locales/pt-BR.po
+@@ -6376,3 +6376,15 @@ msgstr "Seu histórico de exibição e totais."
+ #: src/lib/playback/links.ts
+ msgid "YouTube video"
+ msgstr "Vídeo do YouTube"
++
++#: src/app/settings/audio.tsx
++msgid "Binaural for headphones"
++msgstr "Binaural para fones de ouvido"
++
++#: src/app/settings/audio.tsx
++msgid "Places 5.1, 7.1 and Atmos around you on any headphones instead of folding them to stereo. For headphones only, not speakers."
++msgstr "Coloca o som 5.1, 7.1 e Atmos ao seu redor em qualquer fone de ouvido em vez de reduzi-lo a estéreo. Apenas para fones, não para alto-falantes."
++
++#: src/app/settings/about.tsx
++msgid "iOS app"
++msgstr "App iOS"
+diff --git a/packages/web/src/locales/pt.po b/packages/web/src/locales/pt.po
+index d1ce575af..5b89dcc64 100644
+--- a/packages/web/src/locales/pt.po
++++ b/packages/web/src/locales/pt.po
+@@ -6508,3 +6508,15 @@ msgstr "O seu histórico e totais."
+ #: src/lib/playback/links.ts
+ msgid "YouTube video"
+ msgstr ""
++
++#: src/app/settings/audio.tsx
++msgid "Binaural for headphones"
++msgstr "Binaural para auscultadores"
++
++#: src/app/settings/audio.tsx
++msgid "Places 5.1, 7.1 and Atmos around you on any headphones instead of folding them to stereo. For headphones only, not speakers."
++msgstr "Coloca o som 5.1, 7.1 e Atmos à sua volta em quaisquer auscultadores em vez de o reduzir a estéreo. Apenas para auscultadores, não para colunas."
++
++#: src/app/settings/about.tsx
++msgid "iOS app"
++msgstr "App iOS"
+diff --git a/packages/web/src/locales/ro.po b/packages/web/src/locales/ro.po
+index 3e8507660..9204848ad 100644
+--- a/packages/web/src/locales/ro.po
++++ b/packages/web/src/locales/ro.po
+@@ -6466,3 +6466,15 @@ msgstr "Istoricul tău de vizionare și totalurile."
+ #: src/lib/playback/links.ts
+ msgid "YouTube video"
+ msgstr ""
++
++#: src/app/settings/audio.tsx
++msgid "Binaural for headphones"
++msgstr "Binaural pentru căști"
++
++#: src/app/settings/audio.tsx
++msgid "Places 5.1, 7.1 and Atmos around you on any headphones instead of folding them to stereo. For headphones only, not speakers."
++msgstr "Așază sunetul 5.1, 7.1 și Atmos în jurul tău pe orice căști, în loc să-l reducă la stereo. Doar pentru căști, nu pentru boxe."
++
++#: src/app/settings/about.tsx
++msgid "iOS app"
++msgstr "Aplicația iOS"
+diff --git a/packages/web/src/locales/tr.po b/packages/web/src/locales/tr.po
+index b9a3346c8..76a8ec679 100644
+--- a/packages/web/src/locales/tr.po
++++ b/packages/web/src/locales/tr.po
+@@ -6518,3 +6518,15 @@ msgstr "İzleme geçmişin ve toplamların."
+ #: src/lib/playback/links.ts
+ msgid "YouTube video"
+ msgstr ""
++
++#: src/app/settings/audio.tsx
++msgid "Binaural for headphones"
++msgstr "Kulaklık için binaural"
++
++#: src/app/settings/audio.tsx
++msgid "Places 5.1, 7.1 and Atmos around you on any headphones instead of folding them to stereo. For headphones only, not speakers."
++msgstr "5.1, 7.1 ve Atmos sesi stereoya indirmek yerine herhangi bir kulaklıkta etrafınıza yerleştirir. Yalnızca kulaklık içindir, hoparlör için değil."
++
++#: src/app/settings/about.tsx
++msgid "iOS app"
++msgstr "iOS uygulaması"
+diff --git a/packages/web/src/locales/zh-Hans.po b/packages/web/src/locales/zh-Hans.po
+index 94c0ecc92..d3004bb3f 100644
+--- a/packages/web/src/locales/zh-Hans.po
++++ b/packages/web/src/locales/zh-Hans.po
+@@ -6527,3 +6527,15 @@ msgstr "你的观看历史和统计数据。"
+ #: src/lib/playback/links.ts
+ msgid "YouTube video"
+ msgstr ""
++
++#: src/app/settings/audio.tsx
++msgid "Binaural for headphones"
++msgstr "耳机双耳音效"
++
++#: src/app/settings/audio.tsx
++msgid "Places 5.1, 7.1 and Atmos around you on any headphones instead of folding them to stereo. For headphones only, not speakers."
++msgstr "在任何耳机上将 5.1、7.1 和全景声环绕在你周围，而不是缩混为立体声。仅适用于耳机，不适用于扬声器。"
++
++#: src/app/settings/about.tsx
++msgid "iOS app"
++msgstr "iOS 应用"
+diff --git a/packages/web/src/styles.css b/packages/web/src/styles.css
+index 44d50a362..3fcd67c4d 100644
+--- a/packages/web/src/styles.css
++++ b/packages/web/src/styles.css
+@@ -509,6 +509,86 @@ html[data-art-wash][data-art-glass='liquid']:not(.playing)
+     inset -12px -12px 24px -16px rgb(0 0 0 / 0.32),
+     0 12px 32px -12px rgb(0 0 0 / 0.6);
+ }
++/*
++ * Liquid glass in the iOS app, where nothing behind can bend: clear rather than
++ * frosted, the light catching its top edge and running off down its sides, with
++ * a sheen across it. Cards, tabs and fields sit over the artwork, which is
++ * already blurred, so they barely soften it; menus and sheets over the page
++ * soften more, to stay readable.
++ */
++html[data-host='ios-app'][data-art-wash][data-art-glass='liquid']:not(.playing)
++  :is(
++    .UI-Popover__root,
++    .UI-DropdownMenu__root,
++    .UI-DropdownMenu__subContent,
++    .UI-ContextMenu__root,
++    .UI-Select__content,
++    .UI-Tooltip__root,
++    .UI-Modal__content,
++    .UI-Drawer__content,
++    [data-ui='settings-card-body'],
++    [data-ui='settings-tab-group'],
++    [data-ui='pill-tabs']
++  ) {
++  background-color: rgb(255 255 255 / 0.02);
++  background-image:
++    linear-gradient(
++      125deg,
++      rgb(255 255 255 / 0.16) 0%,
++      rgb(255 255 255 / 0.04) 22%,
++      rgb(255 255 255 / 0) 45%,
++      rgb(255 255 255 / 0) 70%,
++      rgb(255 255 255 / 0.06) 100%
++    ),
++    linear-gradient(to bottom, rgb(255 255 255 / 0.07), rgb(255 255 255 / 0) 30%);
++  border-color: rgb(255 255 255 / 0.14);
++  border-top-color: rgb(255 255 255 / 0.42);
++  border-bottom-color: rgb(255 255 255 / 0.08);
++  box-shadow:
++    inset 0 1px 0 rgb(255 255 255 / 0.35),
++    inset 1px 0 0 rgb(255 255 255 / 0.12),
++    inset -1px 0 0 rgb(255 255 255 / 0.06),
++    inset 0 -1px 0 rgb(255 255 255 / 0.05),
++    inset 0 0 18px rgb(255 255 255 / 0.05),
++    0 16px 40px -16px rgb(0 0 0 / 0.45);
++  backdrop-filter: blur(2px) saturate(1.8) brightness(1.06);
++}
++/* Rows are parted by a hairline of light, not a dark band. */
++html[data-host='ios-app'][data-art-wash][data-art-glass='liquid']:not(.playing)
++  [data-ui='settings-tab-group']
++  > * + * {
++  border-color: rgb(255 255 255 / 0.08) !important;
++  border-top-width: 1px !important;
++}
++html[data-host='ios-app'][data-art-wash][data-art-glass='liquid']:not(.playing)
++  :is(
++    .UI-Popover__root,
++    .UI-DropdownMenu__root,
++    .UI-DropdownMenu__subContent,
++    .UI-ContextMenu__root,
++    .UI-Select__content,
++    .UI-Tooltip__root,
++    .UI-Modal__content,
++    .UI-Drawer__content
++  ) {
++  background-color: rgb(16 16 22 / 0.16);
++  backdrop-filter: blur(9px) saturate(1.9) brightness(0.92);
++  text-shadow: 0 1px 2px rgb(0 0 0 / 0.35);
++}
++html[data-host='ios-app'][data-art-wash][data-art-glass='liquid']:not(.playing)
++  .UI-Input__root {
++  --paper: rgb(0 0 0 / 0.14);
++}
++/* The iOS app draws this bar as the system's glass; the page's stays, unseen, to be tapped. */
++[data-ui='mobile-nav'][data-native] .glass-surface {
++  background: none !important;
++  border-color: transparent !important;
++  box-shadow: none !important;
++  backdrop-filter: none !important;
++}
++[data-ui='mobile-nav'][data-native] .glass-surface * {
++  opacity: 0 !important;
++}
+ /* Fields sit recessed in the glass rather than being glass themselves. */
+ html[data-art-wash][data-art-glass]:not(.playing) .UI-Input__root {
+   --paper: rgb(0 0 0 / 0.25);

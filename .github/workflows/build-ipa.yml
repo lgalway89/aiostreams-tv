@@ -65,7 +65,12 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
-      # The Apple TV app is native and needs neither the web app nor the iPhone build.
+      # The TV's Custom CSS engine, against what a browser does with the same CSS.
+      - name: Test the TV's CSS engine
+        run: |
+          xcrun swiftc -O TV/Sources/StyleEngine.swift tools/css-tests/main.swift -o "$RUNNER_TEMP/css-tests"
+          "$RUNNER_TEMP/css-tests"
+
       - uses: pnpm/action-setup@v4
         if: env.IOS == 'on'
         with:
@@ -80,6 +85,20 @@ jobs:
         run: |
           [ -n "$AIOSTREAMS_REF" ] || unset AIOSTREAMS_REF
           scripts/build-web.sh
+
+      # The torrent and usenet engine for the iOS app; the compiled crates are kept between runs.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/engine/target
+          key: engine-${{ runner.os }}-${{ hashFiles('native/engine/Cargo.lock', 'native/engine/src/**') }}
+          restore-keys: engine-${{ runner.os }}-
+      - name: Build the engine
+        run: |
+          command -v rustup >/dev/null || { curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; export PATH="$HOME/.cargo/bin:$PATH"; }
+          scripts/build-engine.sh
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -129,4 +148,20 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/releases" --paginate > build/releases.json
           python3 scripts/altstore-source.py build/releases.json "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" \
             build/AIOStreams.ipa build/altstore.json
-          gh release upload "$GITHUB_REF_NAME" build/altstore.json --clobber
+          # The Apple TV app's, in the same format, for tvOS sideloaders (ATVLoadly, FlareStore).
+          python3 scripts/altstore-source.py build/releases.json "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" \
+            build/AIOStreams-tvOS.ipa build/altstore-tvos.json tvos
+          gh release upload "$GITHUB_REF_NAME" build/altstore.json build/altstore-tvos.json --clobber
+          # And on the altstore branch, whose raw address always holds the last complete source:
+          # releases/latest points at a new release before its build attaches the file above, and
+          # a source added meanwhile reads GitHub's error page ("not valid JSON").
+          if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/altstore" >/dev/null 2>&1; then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref=refs/heads/altstore -f sha="$GITHUB_SHA" >/dev/null
+          fi
+          for file in altstore.json altstore-tvos.json; do
+            current=$(gh api "repos/$GITHUB_REPOSITORY/contents/$file?ref=altstore" --jq .sha 2>/dev/null || true)
+            gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/$file" \
+              -f branch=altstore -f message="$file for $GITHUB_REF_NAME" \
+              -f content="$(base64 < "build/$file" | tr -d '\n')" \
+              ${current:+-f sha="$current"} >/dev/null
+          done

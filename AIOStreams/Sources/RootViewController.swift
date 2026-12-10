@@ -19,6 +19,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private let levels = Levels()
     private let bridge = Bridge()
     private var webView: WKWebView!
+    /// The bottom bar as the system's Liquid glass, over the page's own unseen one.
+    private var nativeBar: NativeBar!
     private var player: PlayerChannel!
     private var pictureInPicture: PictureInPicture!
     /// The web app's logo, covering the page until its own splash has drawn.
@@ -77,7 +79,9 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         webView.scrollView.backgroundColor = .clear
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.scrollView.bounces = false
-        webView.allowsBackForwardNavigationGestures = true
+        // WebKit's own back swipe slides the page off over a blank web view while the last page
+        // loads again; the page's own back slide, fed by the edge swipes below, shows it at once.
+        webView.allowsBackForwardNavigationGestures = false
         webView.allowsLinkPreview = false
         webView.isInspectable = true
         webView.navigationDelegate = self
@@ -95,6 +99,11 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                 view.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             ])
         }
+        let bar = NativeBar(webView: webView)
+        bar.frame = root.bounds
+        bar.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        root.addSubview(bar)
+        nativeBar = bar
         let cover = LaunchLogo(frame: root.bounds)
         cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         root.addSubview(cover)
@@ -111,6 +120,14 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         player.showVideo = { [weak self] shown in
             self?.stage.show(shown)
             self?.overlay.isHidden = !shown
+        }
+        // A swipe in from either edge goes back, as on Android: the page slides off with the finger
+        // over the one beneath (upstream `back-slide.ts`, fed as the Android app feeds it).
+        for edge in [UIRectEdge.left, .right] {
+            let swipe = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(backSwipe(_:)))
+            swipe.edges = edge
+            webView.addGestureRecognizer(swipe)
+            webView.scrollView.panGestureRecognizer.require(toFail: swipe)
         }
         // Drags of the small video, which the page can't follow over the app's own video.
         let drag = UIPanGestureRecognizer(target: self, action: #selector(dragMiniPlayer(_:)))
@@ -145,13 +162,134 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         }
         DownloadQueue.shared.send = { [weak self] message in self?.bridge.send(message) }
         bridge.onMessage = { [weak self] type, message in self?.handle(type, message) }
+        EngineHost.shared.send = { [weak self] json in self?.bridge.send(json: json) }
         webView.load(URLRequest(url: DemoMode.startURL ?? WebAssets.startURL))
+        stuckTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.checkStuck() }
+        }
+    }
+
+    // MARK: - A page stuck loading
+
+    /// Since when the page has shown nothing but its loading spinner, or not answered at all.
+    private var stuckSince: Date?
+    /// The reset was offered for this page load.
+    private var stuckOffered = false
+    private var probing = false
+    private var stuckTimer: Timer?
+    private static let stuckAfter: TimeInterval = 20
+
+    /// True while the whole page is one loading spinner, or blank.
+    private static let stuckProbe = """
+    (() => {
+      const big = (e) => {
+        const r = e.getBoundingClientRect();
+        return r.width >= innerWidth * 0.9 && r.height >= innerHeight * 0.9;
+      };
+      if ([...document.querySelectorAll('.UI-LoadingOverlay__overlay')].some(big)) return true;
+      return !document.body || (!document.body.innerText.trim() && !document.querySelector('video'));
+    })()
+    """
+
+    /// Saved web data that went bad left the page on its spinner after every launch, and only
+    /// reinstalling helped (issue #10): after a while, offer to clear it instead.
+    private func checkStuck() {
+        // Never over something playing, whose page can show nothing on purpose.
+        guard !stuckOffered, presentedViewController == nil, player?.hasMedia != true, !fullscreen,
+              UIApplication.shared.applicationState == .active else {
+            stuckSince = nil
+            return
+        }
+        // An answer still outstanding from the last look counts as stuck too.
+        if probing {
+            noteStuck(true)
+            return
+        }
+        probing = true
+        webView.evaluateJavaScript(Self.stuckProbe) { [weak self] result, _ in
+            guard let self else { return }
+            probing = false
+            noteStuck((result as? Bool) == true)
+        }
+    }
+
+    private func noteStuck(_ stuck: Bool) {
+        guard stuck else {
+            stuckSince = nil
+            return
+        }
+        let since = stuckSince ?? Date()
+        stuckSince = since
+        if Date().timeIntervalSince(since) >= Self.stuckAfter { offerReset() }
+    }
+
+    private func offerReset() {
+        guard !stuckOffered, presentedViewController == nil else { return }
+        stuckOffered = true
+        AppLog.warn("app", "the page has been loading for \(Int(Self.stuckAfter))s; offering a reset")
+        let alert = UIAlertController(
+            title: String(localized: "AIOStreams is taking a long time to start"),
+            message: String(localized: "If it stays stuck, resetting clears the app's saved data and sign-ins, as reinstalling would. Your downloads stay."),
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: String(localized: "Keep waiting"), style: .cancel) { [weak self] _ in
+            // Asks again if it is still stuck a while later.
+            self?.stuckSince = nil
+            self?.stuckOffered = false
+        })
+        alert.addAction(UIAlertAction(title: String(localized: "Reset"), style: .destructive) { [weak self] _ in
+            self?.resetWebData()
+        })
+        present(alert, animated: true)
+    }
+
+    private func resetWebData() {
+        AppLog.warn("app", "clearing the page's saved data")
+        let store = webView.configuration.websiteDataStore
+        store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) { [weak self] in
+            guard let self else { return }
+            player?.pageLoading()
+            webView.load(URLRequest(url: WebAssets.startURL))
+        }
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         // A turn or resize moves the page's frame with it.
         stage.refresh()
+    }
+
+    // MARK: - Back swipe
+
+    /// The finger's share of the width, which the page moves by; let go past a third, or flicked,
+    /// it goes back, else it slides home again. Full screen, the player keeps the edges.
+    @objc private func backSwipe(_ swipe: UIScreenEdgePanGestureRecognizer) {
+        let width = max(webView.bounds.width, 1)
+        let fromRight = swipe.edges == .right
+        let sign: CGFloat = fromRight ? -1 : 1
+        let progress = min(max(sign * swipe.translation(in: webView).x / width, 0), 1)
+        switch swipe.state {
+        case .began:
+            guard !fullscreen else {
+                swipe.isEnabled = false
+                swipe.isEnabled = true
+                return
+            }
+            bridge.send(["type": "back-gesture", "event": "start", "fromRight": fromRight])
+        case .changed:
+            bridge.send(["type": "back-gesture", "event": "move", "progress": progress])
+        case .ended:
+            let flicked = sign * swipe.velocity(in: webView).x > 600
+            if progress > 0.33 || (flicked && progress > 0.05) {
+                bridge.send(["type": "back"])
+            } else {
+                bridge.send(["type": "back-gesture", "event": "cancel"])
+            }
+        case .cancelled, .failed:
+            bridge.send(["type": "back-gesture", "event": "cancel"])
+        default:
+            break
+        }
     }
 
     // MARK: - The mini player's drag
@@ -201,6 +339,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                 "mpv": NSNull(),
                 "ffmpeg": NSNull(),
                 "player": AppInfo.player,
+                "engine": EngineHost.version.map { $0 as Any } ?? NSNull(),
             ])
         case "player-frame":
             // The mini player: where the page wants the video, or nil for full screen.
@@ -213,6 +352,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             // The page's Picture in Picture button; `value: false` asks to leave it.
             if JSON.flag(message["value"]) == false { pictureInPicture.stopForRestore() }
             else { pictureInPicture.toggle() }
+        case "nav-bar":
+            nativeBar.update(message)
         case "fullscreen":
             setFullscreen(JSON.flag(message["value"]) ?? !fullscreen)
         case "update-check":
@@ -290,6 +431,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     private func setFullscreen(_ on: Bool) {
         fullscreen = on
+        nativeBar.suspended = on
         // Landscape for the player only with the whole screen; beside another app, the window stays as it is.
         let turns = on && ownsScreen
         AppDelegate.orientations = turns ? .landscape : .allButUpsideDown
@@ -313,6 +455,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             "Screen: \(view.bounds.size), margins \(view.safeAreaInsets)",
             "Web: \(web ?? "?")",
             "Server: \(server ?? "none")",
+            "Stream engine: \(EngineHost.version ?? "not in this build")",
             player.diagnostics,
             "",
             AppLog.recent,
@@ -376,13 +519,17 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        nativeBar.reset()
         bridge.pageLoading()
         linksReady = false
+        stuckSince = nil
+        stuckOffered = false
         player?.pageLoading()
         if fullscreen { setFullscreen(false) }
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        nativeBar.reset()
         AppLog.warn("app", "the page's process ended; loading it again")
         player?.pageLoading()
         webView.reload()

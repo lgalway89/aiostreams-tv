@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // Live TV, after the web app's (app/live-tv, features/live-tv/live-tv.ts): the server's channels by
 // group, as a list with what's on now and next, or as a guide of the coming hours. Choosing a
@@ -52,8 +53,20 @@ struct LiveTVView: View {
     /// Programmes by channel, from the half hour before now to six hours on.
     @State private var schedules: [String: [Item]] = [:]
     @State private var now = Date()
+    /// The guide's day, from today: earlier days for catch-up, as far back as the server's guide goes.
+    @State private var day = 0
+    /// The days the server's guide covers (/LiveTv/GuideInfo), back as far as channels keep programmes.
+    @State private var guideRange: (from: Date, to: Date)?
+    /// The earliest programme the server keeps for the listed channels, for catch-up: a server's
+    /// guide info can start today while its channels keep days of programmes behind.
+    @State private var pastFrom: Date?
+    @State private var lookedBack = false
     @State private var choice: VersionChoice?
     @Environment(\.scenePhase) private var scenePhase
+    /// On the group chosen, at the top: Back from the guide or the list comes here first, and
+    /// leaves Live TV only from here, as the official apps' Back does.
+    @FocusState private var topFocus: String?
+    private var atTop: Bool { topFocus == group }
 
     private static let page = 100
 
@@ -80,8 +93,23 @@ struct LiveTVView: View {
             }
         }
         .edgeToEdge()
+        .css("live-tv")
+        .onAppear {
+            PageBack.handler = {
+                guard !atTop else { return false }
+                topFocus = group
+                return true
+            }
+        }
+        .onDisappear { PageBack.handler = nil }
         .playFlow($choice)
         .task { await loadGroups() }
+        .task { await loadGuideRange() }
+        // Another day: its programmes, for the channels already listed.
+        .onChange(of: day) { _, _ in
+            schedules = [:]
+            Task { await loadSchedules(for: channels.map(\.id)) }
+        }
         .task(id: group) { await reload() }
         .task {
             // The clock moves every 30 s; the list itself is fetched again every 2 minutes,
@@ -131,25 +159,61 @@ struct LiveTVView: View {
 
     // MARK: Groups and view
 
+    /// As the official page's: the groups across, then the day and Guide or Channels at the end.
     private var controls: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: Theme.px(8)) {
-                Button { setGuide(false) } label: { Label(L("List"), systemImage: "list.bullet") }
-                    .buttonStyle(SoftPillStyle(selected: !guide))
-                Button { setGuide(true) } label: { Label(L("Guide"), systemImage: "calendar.day.timeline.left") }
-                    .buttonStyle(SoftPillStyle(selected: guide))
-                Rectangle().fill(.white.opacity(0.15)).frame(width: Theme.px(1), height: Theme.px(24))
-                    .padding(.horizontal, Theme.px(8))
-                ForEach(groups) { item in
-                    Button(item.name) { choose(item.id) }
-                        .buttonStyle(SoftPillStyle(selected: item.id == group))
+        HStack(spacing: Theme.px(16)) {
+            ScrollView(.horizontal) {
+                HStack(spacing: Theme.px(8)) {
+                    ForEach(groups) { item in
+                        Button(item.name) { choose(item.id) }
+                            .buttonStyle(SoftPillStyle(selected: item.id == group))
+                            .focused($topFocus, equals: item.id)
+                            .css("pill-tab", ["data-selected": cssFlag(item.id == group)])
+                    }
                 }
+                .css("pill-tabs", ["data-name": "live-group"])
+                // Room inside the clip for a pill's focus ring and lift.
+                .padding(.vertical, Theme.px(14))
+                .padding(.horizontal, pageInset)
             }
-            .pagePadding()
-            .padding(.vertical, Theme.px(8))
+            // Clipped at its own edges, so the groups scroll out of sight before the day and Guide or
+            // Channels beside them rather than under them.
+            .scrollClipDisabled(false)
+            .clipped()
+            .frame(maxWidth: .infinity)
+            .focusSection()
+            HStack(spacing: Theme.px(8)) {
+                if guide && dayOffsets.count > 1 {
+                    // The day the guide shows, as the web app's day picker.
+                    Menu {
+                        ForEach(dayOffsets, id: \.self) { offset in
+                            Button { day = offset } label: {
+                                if offset == day { Label(dayName(offset), systemImage: "checkmark") } else { Text(dayName(offset)) }
+                            }
+                        }
+                    } label: {
+                        Label(dayName(day), systemImage: "calendar")
+                    }
+                    .buttonStyle(SoftPillStyle(selected: day != 0))
+                    .css("live-day-picker")
+                }
+                // Guide or Channels, one pair as the official page's.
+                HStack(spacing: Theme.px(4)) {
+                    Button(L("Guide")) { setGuide(true) }
+                        .buttonStyle(SoftPillStyle(selected: guide))
+                        .css("pill-tab", ["data-selected": cssFlag(guide)])
+                    Button(L("Channels")) { setGuide(false) }
+                        .buttonStyle(SoftPillStyle(selected: !guide))
+                        .css("pill-tab", ["data-selected": cssFlag(!guide)])
+                }
+                .padding(Theme.px(4))
+                .background(Capsule().fill(Color.white.opacity(0.06)))
+                .css("pill-tabs", ["data-name": "live-view"])
+            }
+            .padding(.trailing, pageMargin)
+            .focusSection()
         }
         .edgeToEdge()
-        .focusSection()
     }
 
     private func setGuide(_ on: Bool) {
@@ -218,6 +282,10 @@ struct LiveTVView: View {
         guard asked == group else { return }
         channels += found
         loaded = true
+        if !lookedBack {
+            lookedBack = true
+            Task { await findPastRange(Array(found.prefix(20)).map(\.id)) }
+        }
         await loadSchedules(for: found.map(\.id))
     }
 
@@ -248,8 +316,9 @@ struct LiveTVView: View {
             count = max(result.totalRecordCount ?? 0, found.count)
         }
         guard asked == group else { return }
+        let askedDay = day
         let fresh = await fetchSchedules(for: found.map(\.id))
-        guard asked == group else { return }
+        guard asked == group, askedDay == day else { return }
         let changed = found.map(\.id) != channels.map(\.id)
             || found.map { $0.currentProgram?.name } != channels.map { $0.currentProgram?.name }
         if changed { channels = found }
@@ -258,11 +327,68 @@ struct LiveTVView: View {
     }
 
     /// The window the guide shows: two hours back, for programmes a channel keeps, to six on.
+    /// The window the guide shows: the chosen day, midnight to midnight, as the web app's guide;
+    /// today runs at least six hours on from now, past midnight late in the evening.
     private var window: (start: Date, end: Date) {
-        let step = 30.0 * 60
-        let halfHour = Date(timeIntervalSince1970: (now.timeIntervalSince1970 / step).rounded(.down) * step)
-        let start = halfHour.addingTimeInterval(-GuideView.hoursBack * 3600)
-        return (start, halfHour.addingTimeInterval(6 * 3600))
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: now)
+        let start = calendar.date(byAdding: .day, value: day, to: today) ?? today
+        let end = calendar.date(byAdding: .day, value: 1, to: start) ?? start.addingTimeInterval(86_400)
+        return (start, day == 0 ? max(end, now.addingTimeInterval(6 * 3600)) : end)
+    }
+
+    /// Days from today the guide covers: back to the server's first, on to its last (a week where
+    /// it doesn't say), as the web app's `dayOffsets`.
+    private var dayOffsets: [Int] {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: now)
+        let days = { (from: Date, to: Date) in calendar.dateComponents([.day], from: from, to: to).day ?? 0 }
+        var back = 0, ahead = 7
+        if let range = guideRange {
+            if range.from < today { back = days(calendar.startOfDay(for: range.from), today) }
+            if range.to > today { ahead = max(1, days(today, range.to)) }
+        }
+        if let pastFrom, pastFrom < today { back = max(back, days(calendar.startOfDay(for: pastFrom), today)) }
+        return Array(-back..<ahead)
+    }
+
+    private func dayName(_ offset: Int) -> String {
+        switch offset {
+        case 0: return L("Today")
+        case 1: return L("Tomorrow")
+        case -1: return L("Yesterday")
+        default:
+            let date = Calendar.current.date(byAdding: .day, value: offset, to: Calendar.current.startOfDay(for: now)) ?? now
+            return date.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated).locale(AppLanguage.locale))
+        }
+    }
+
+    /// How far back the channels' programmes go, up to a month: the earliest the server returns
+    /// for the first channels listed, so catch-up reaches the days the provider keeps.
+    private func findPastRange(_ ids: [String]) async {
+        guard !ids.isEmpty, let client = session.client, let userId = session.userId else { return }
+        let iso = ISO8601DateFormatter()
+        let today = Calendar.current.startOfDay(for: Date())
+        let result: ItemsResult? = try? await client.post("/LiveTv/Programs", body: [
+            "UserId": userId,
+            "ChannelIds": ids,
+            "MinEndDate": iso.string(from: today.addingTimeInterval(-31 * 86_400)),
+            "MaxStartDate": iso.string(from: today),
+            "SortBy": ["StartDate"],
+            "Limit": 1,
+        ])
+        pastFrom = result?.items?.compactMap(\.starts).min()
+    }
+
+    private func loadGuideRange() async {
+        guard let client = session.client else { return }
+        struct GuideInfo: Decodable {
+            let startDate: String?
+            let endDate: String?
+        }
+        guard let info: GuideInfo = try? await client.get("/LiveTv/GuideInfo"),
+              let from = parseDate(info.startDate), let to = parseDate(info.endDate) else { return }
+        guideRange = (from, to)
     }
 
     private func loadSchedules(for ids: [String]) async {
@@ -274,6 +400,7 @@ struct LiveTVView: View {
         guard !ids.isEmpty, let client = session.client, let userId = session.userId else { return schedules }
         let iso = ISO8601DateFormatter()
         let (start, end) = window
+        let asked = day
         for batch in stride(from: 0, to: ids.count, by: 50).map({ Array(ids[$0..<min($0 + 50, ids.count)]) }) {
             let result: ItemsResult? = try? await client.post("/LiveTv/Programs", body: [
                 "UserId": userId,
@@ -283,6 +410,7 @@ struct LiveTVView: View {
                 "SortBy": ["StartDate"],
                 "Fields": ["Overview", "Genres"],
             ])
+            guard asked == day else { return [:] }
             for programme in result?.items ?? [] {
                 guard let channel = programme.channelId else { continue }
                 schedules[channel, default: []].append(programme)
@@ -425,6 +553,7 @@ private struct ChannelRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .buttonStyle(RowStyle())
+        .css("channel-row")
     }
 }
 
@@ -434,15 +563,93 @@ private struct ChannelRow: View {
 /// redraws them alone rather than every row.
 @MainActor
 private final class GuideFocus: ObservableObject {
+    /// Holds the grid where it is across while focus moves from row to row.
+    let lock = GuideScrollLock()
     @Published var programme: Item?
+    /// The channel of the row with focus, which the panel above names and plays.
+    @Published var channel: Item?
 }
 
 /// Where the grid is scrolled, which the channels down the side and the times across the top
 /// follow, without the grid redrawing for it.
+/// The grid's scroll view, held where it is across while focus moves up or down: tvOS scrolls a
+/// focused view clear of the edges, which moved the guide back and forth in time from row to
+/// row. A move left or right along a row scrolls as before. The scroll view's fast-scroll index
+/// (hold up or down, then click) is off too: it jumped past rows faster than they could be built.
+@MainActor
+final class GuideScrollLock {
+    private weak var scroll: UIScrollView?
+    private var observation: NSKeyValueObservation?
+    private var row: Int?
+    private var lockedX: CGFloat?
+
+    func attach(_ view: UIScrollView) {
+        guard view !== scroll else { return }
+        scroll = view
+        view.indexDisplayMode = .alwaysHidden
+        observation = view.observe(\.contentOffset, options: [.new]) { [weak self] view, _ in
+            MainActor.assumeIsolated { self?.hold(view) }
+        }
+    }
+
+    private func hold(_ view: UIScrollView) {
+        guard let x = lockedX, abs(view.contentOffset.x - x) > 0.5 else { return }
+        view.contentOffset = CGPoint(x: x, y: view.contentOffset.y)
+    }
+
+    /// Focus is on a cell in `row`: from another row it was a move up or down, which keeps the
+    /// time across; along the same row it was a move left or right, which may scroll.
+    func focused(row: Int) {
+        if let previous = self.row, previous != row {
+            if lockedX == nil { lockedX = scroll?.contentOffset.x }
+        } else {
+            lockedX = nil
+        }
+        self.row = row
+    }
+
+    /// The guide's own scrolls, such as opening at now, move it freely.
+    func release() { lockedX = nil }
+}
+
+/// Finds the scroll view it sits in, for the lock.
+private struct GuideScrollProbe: UIViewRepresentable {
+    let lock: GuideScrollLock
+
+    func makeUIView(context: Context) -> Probe {
+        let view = Probe()
+        view.lock = lock
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ view: Probe, context: Context) {}
+
+    final class Probe: UIView {
+        weak var lock: GuideScrollLock?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            var view = superview
+            while let current = view, !(current is UIScrollView) { view = current.superview }
+            if let scroll = view as? UIScrollView { lock?.attach(scroll) }
+        }
+    }
+}
+
+/// The stretch of the day the grid shows across, which the rows fit their programmes to, apart
+/// from the scroll's other changes so a move up or down doesn't redraw them.
+@MainActor
+private final class GuideColumns: ObservableObject {
+    @Published var x: CGFloat = 0
+    @Published var width: CGFloat = 0
+}
+
 @MainActor
 private final class GuideScroll: ObservableObject {
     @Published var offset: CGPoint = .zero
     @Published var height: CGFloat = 0
+    @Published var width: CGFloat = 0
 }
 
 /// Channels down the side and the coming hours across, each programme as wide as it lasts. The
@@ -459,13 +666,13 @@ private struct GuideView: View {
 
     @StateObject private var focus = GuideFocus()
     @StateObject private var scrolled = GuideScroll()
+    @StateObject private var columns = GuideColumns()
     /// Where the grid is scrolled: half an hour before now as it opens, once the window is known.
     @State private var scroll = ScrollPosition(edge: .leading)
 
-    /// How far back the guide reaches, for catch-up; it opens at now.
-    static let hoursBack: Double = 2
-
     static let minute = Theme.px(4)
+    /// The line where now is, red as in the official guide.
+    static let nowColour = Color(red: 0.86, green: 0.24, blue: 0.24)
     static let rowHeight = Theme.px(56)
     static let gap = Theme.px(4)
     static let channelWidth = Theme.px(200)
@@ -477,8 +684,19 @@ private struct GuideView: View {
 
     private var layout: GuideLayout { GuideLayout(window: window) }
 
+    /// Opens at the time of day it is now, half an hour back: now, today; the same hour another day.
+    private func settleColumns() {
+        if columns.x != scrolled.offset.x || columns.width != scrolled.width {
+            columns.x = scrolled.offset.x
+            columns.width = scrolled.width
+        }
+    }
+
     private func openAtNow() {
-        scroll.scrollTo(point: CGPoint(x: max(0, layout.x(now) - 30 * Self.minute), y: scrolled.offset.y))
+        focus.lock.release()
+        let intoDay = now.timeIntervalSince(Calendar.current.startOfDay(for: now))
+        let at = layout.x(window.start.addingTimeInterval(intoDay))
+        scroll.scrollTo(point: CGPoint(x: max(0, at - 30 * Self.minute), y: scrolled.offset.y))
     }
 
     /// Scrolls a channel down the side fully into sight, as the grid's rows go with it.
@@ -494,12 +712,16 @@ private struct GuideView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.px(12)) {
-            GuideDetails(focus: focus)
-                .frame(height: Theme.px(72), alignment: .topLeading)
+            GuideDetails(focus: focus, now: now, play: play, playFromStart: playFromStart)
+                .css("programme-details")
+                .frame(height: Theme.px(230), alignment: .topLeading)
                 .pagePadding()
+            // The times and the grid meet, so the line at now runs unbroken from one into the other.
+            VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: Self.gap) {
                 Color.clear.frame(width: Self.channelWidth, height: Self.timesHeight)
                 GuideTimes(scrolled: scrolled, layout: layout, now: now)
+                    .css("guide-ruler")
             }
             .padding(.leading, pageInset)
             HStack(alignment: .top, spacing: Self.gap) {
@@ -509,12 +731,24 @@ private struct GuideView: View {
                 ScrollView([.horizontal, .vertical]) {
                     LazyVStack(alignment: .leading, spacing: Self.gap) {
                         ForEach(Array(channels.enumerated()), id: \.element.id) { index, channel in
-                            GuideRow(channel: channel, programmes: schedules[channel.id] ?? [], layout: layout, now: now,
-                                     focus: focus, play: play, playFromStart: playFromStart)
+                            GuideRow(row: index, channel: channel, programmes: schedules[channel.id] ?? [], layout: layout, now: now,
+                                     focus: focus, scrolled: scrolled, columns: columns, play: play, playFromStart: playFromStart)
                                 .onAppear { if index >= channels.count - 10 { more() } }
                         }
                     }
                     .padding(.vertical, Self.inset)
+                    .background(GuideScrollProbe(lock: focus.lock).frame(width: 0, height: 0), alignment: .topLeading)
+                    // Now, down through every row.
+                    .overlay(alignment: .topLeading) {
+                        if now >= window.start && now < window.end {
+                            Rectangle().fill(Self.nowColour)
+                                .frame(width: Theme.px(2))
+                                .frame(maxHeight: .infinity)
+                                .css("guide-now")
+                                .offset(x: layout.x(now))
+                                .allowsHitTesting(false)
+                        }
+                    }
                     .padding(.trailing, pageMargin)
                 }
                 .scrollIndicators(.hidden)
@@ -527,13 +761,29 @@ private struct GuideView: View {
                 } action: { _, visible in
                     scrolled.offset = visible.origin
                     scrolled.height = visible.height
+                    scrolled.width = visible.width
+                    // The first measure fits the rows at once; later ones as each scroll settles.
+                    if columns.width == 0 { settleColumns() }
                 }
                 // Opens half an hour before now, with the earlier programmes a channel keeps to the left;
                 // again once the window is known, as the guide loads after the grid first draws.
                 .onAppear { openAtNow() }
                 .onChange(of: window.start) { _, _ in openAtNow() }
+                // The rows fit their programmes to what shows once a scroll settles, not on every
+                // frame of it, so the scroll itself only moves them.
+                .onScrollPhaseChange { _, phase in
+                    if phase == .idle { settleColumns() }
+                }
             }
             .frame(maxHeight: .infinity, alignment: .top)
+            }
+            .padding(.top, Theme.px(6))
+            // On a card of its own, as the official guide sits below its panel.
+            .background {
+                RoundedRectangle(cornerRadius: Theme.px(14), style: .continuous)
+                    .fill(Color.black.opacity(0.25))
+            }
+            .css("guide")
         }
         .focusSection()
     }
@@ -550,34 +800,134 @@ private struct GuideLayout {
     }
 }
 
-/// What the programme with focus is, above the grid.
+/// What the programme with focus is, above the grid, as the official guide's panel: its channel,
+/// its name, when it runs and how far along, what it's about and what can be done with it, with
+/// its picture beside.
 private struct GuideDetails: View {
     @EnvironmentObject private var prefs: Preferences
+    @EnvironmentObject private var session: Session
     @ObservedObject var focus: GuideFocus
+    @ObservedObject private var reminders = LiveReminders.shared
+    let now: Date
+    let play: (Item) -> Void
+    let playFromStart: (Item) -> Void
 
     var body: some View {
-        if let programme = focus.programme {
-            VStack(alignment: .leading, spacing: Theme.px(4)) {
-                HStack(spacing: Theme.px(10)) {
-                    Text(programme.name ?? "").font(Theme.font(Theme.lg, .semibold)).lineLimit(1)
-                    if let start = programme.starts, let end = programme.ends {
-                        Text(verbatim: "\(prefs.time(start)) – \(prefs.time(end))")
-                            .font(Theme.font(Theme.sm))
-                            .foregroundStyle(Theme.gray400)
-                    }
-                    if let channel = programme.channelName {
-                        Text(channel).font(Theme.font(Theme.sm)).foregroundStyle(Theme.gray400)
+        HStack(alignment: .top, spacing: Theme.px(32)) {
+            if let channel = focus.channel {
+                details(channel, focus.programme)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                picture(channel, focus.programme)
+            } else {
+                Text(L("Choose a programme on now to watch its channel, or an earlier one marked ↺ to watch it from the start. Choosing one still to come reminds you as it starts."))
+                    .font(Theme.font(Theme.sm))
+                    .foregroundStyle(Theme.gray400)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func details(_ channel: Item, _ programme: Item?) -> some View {
+        let start = programme?.starts, end = programme?.ends
+        let airing = start.map { $0 <= now } == true && end.map { now < $0 } == true
+        let ended = end.map { $0 <= now } == true
+        let kept = ended && programme?.aiostreams?.catchup == true
+        VStack(alignment: .leading, spacing: Theme.px(8)) {
+            Text(verbatim: [channel.channelNumber, channel.name].compactMap { $0 }.joined(separator: " · "))
+                .font(Theme.font(Theme.sm, .medium))
+                .foregroundStyle(Theme.gray400)
+                .lineLimit(1)
+            // A channel with no guide is named by itself, as the official guide does.
+            Text(verbatim: programme?.name ?? channel.name ?? "")
+                .font(Theme.font(Theme.xl2, .bold))
+                .lineLimit(1)
+            if let start, let end {
+                HStack(spacing: Theme.px(6)) {
+                    Text(verbatim: "\(prefs.time(start)) – \(prefs.time(end))")
+                    if airing {
+                        let left = Int(end.timeIntervalSince(now) / 60)
+                        Text(verbatim: "·")
+                        Text(L("%@ left", left >= 60 ? "\(left / 60)h \(left % 60)m" : "\(max(left, 1))m"))
                     }
                 }
-                if let overview = programme.overview {
-                    Text(overview).font(Theme.font(Theme.sm)).foregroundStyle(Theme.gray300).lineLimit(2)
+                .font(Theme.font(Theme.sm))
+                .foregroundStyle(Theme.gray300)
+                if airing {
+                    // How far along it is.
+                    GeometryReader { proxy in
+                        let share = now.timeIntervalSince(start) / max(end.timeIntervalSince(start), 1)
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.white.opacity(0.15))
+                            Capsule().fill(Color.white).frame(width: proxy.size.width * min(max(share, 0), 1))
+                        }
+                    }
+                    .frame(width: Theme.px(420), height: Theme.px(4))
                 }
             }
-        } else {
-            Text(L("Choose a programme on now to watch its channel, or an earlier one marked ↺ to watch it from the start. Choosing one still to come reminds you as it starts."))
-                .font(Theme.font(Theme.sm))
-                .foregroundStyle(Theme.gray400)
+            if let overview = programme?.overview {
+                Text(overview).font(Theme.font(Theme.sm)).foregroundStyle(Theme.gray300).lineLimit(2)
+            }
+            HStack(spacing: Theme.px(10)) {
+                if let programme, kept {
+                    Button { playFromStart(programme) } label: { Label(L("From the start"), systemImage: "arrow.counterclockwise") }
+                        .buttonStyle(PrimaryPillStyle())
+                    Button { play(channel) } label: { Label(L("Watch"), systemImage: "play.fill") }
+                        .buttonStyle(SecondaryPillStyle())
+                } else if let programme, !airing, !ended {
+                    // One still to come: a reminder as it starts.
+                    Button { reminders.toggle(programme, on: channel) } label: {
+                        Label(L("Reminder"), systemImage: reminders.isSet(programme.id) ? "bell.fill" : "bell")
+                    }
+                    .buttonStyle(PrimaryPillStyle())
+                    Button { play(channel) } label: { Label(L("Watch"), systemImage: "play.fill") }
+                        .buttonStyle(SecondaryPillStyle())
+                } else {
+                    Button { play(channel) } label: { Label(L("Watch"), systemImage: "play.fill") }
+                        .buttonStyle(PrimaryPillStyle())
+                    if let programme, airing, programme.aiostreams?.catchup == true {
+                        Button { playFromStart(programme) } label: { Label(L("From the start"), systemImage: "arrow.counterclockwise") }
+                            .buttonStyle(SecondaryPillStyle())
+                    }
+                }
+            }
+            .padding(.top, Theme.px(4))
+            .focusSection()
         }
+    }
+
+    /// The programme's picture where it has one, else the channel's logo, as the official panel
+    /// shows them before anything plays.
+    private func picture(_ channel: Item, _ programme: Item?) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: Theme.px(16), style: .continuous).fill(Color.black)
+            if let programme, let client = session.client, let url = client.still(programme, height: 360) {
+                AsyncImage(url: url) { phase in
+                    if case .success(let image) = phase {
+                        image.resizable().scaledToFill()
+                    } else {
+                        ChannelLogo(channel: channel).padding(Theme.px(40)).opacity(0.6)
+                    }
+                }
+            } else {
+                ChannelLogo(channel: channel).padding(Theme.px(40)).opacity(0.6)
+            }
+            // What Watch plays, as the official panel marks it.
+            Image(systemName: "play.fill")
+                .font(.system(size: Theme.px(22), weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(Theme.px(16))
+                .background(Circle().fill(Color.black.opacity(0.45)))
+        }
+        .frame(width: Theme.px(384), height: Theme.px(216))
+        .clipShape(RoundedRectangle(cornerRadius: Theme.px(16), style: .continuous))
+    }
+}
+
+/// A guide cell draws its own focus: white, as the official guide's.
+private struct GuideCellStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? 0.85 : 1)
     }
 }
 
@@ -593,13 +943,19 @@ private struct GuideTimes: View {
         ZStack(alignment: .topLeading) {
             ForEach(0..<Int(window.end.timeIntervalSince(window.start) / 1800), id: \.self) { index in
                 let time = window.start.addingTimeInterval(Double(index) * 1800)
+                // A divider at each half hour, as the official guide's ruler.
+                Rectangle().fill(Color.white.opacity(0.12))
+                    .frame(width: Theme.px(1), height: GuideView.timesHeight)
+                    .offset(x: layout.x(time))
                 Text(prefs.time(time))
                     .font(Theme.font(Theme.xs, .medium))
                     .foregroundStyle(Theme.gray400)
                     .fixedSize()
                     .offset(x: layout.x(time) + Theme.px(4))
             }
-            Rectangle().fill(Theme.ring).frame(width: Theme.px(2), height: GuideView.timesHeight).offset(x: layout.x(now))
+            if now >= window.start && now < window.end {
+                Rectangle().fill(GuideView.nowColour).frame(width: Theme.px(2), height: GuideView.timesHeight).offset(x: layout.x(now))
+            }
         }
         .frame(width: layout.width, height: GuideView.timesHeight, alignment: .topLeading)
         .offset(x: -scrolled.offset.x)
@@ -643,14 +999,17 @@ private struct GuideChannel: View {
         Button(action: action) {
             Focused { isFocused in
                 HStack(spacing: Theme.px(10)) {
+                    Text(channel.channelNumber ?? "")
+                        .font(Theme.font(Theme.xs, .medium))
+                        .foregroundStyle(Theme.gray400)
+                        .monospacedDigit()
+                        .frame(width: Theme.px(34), alignment: .trailing)
+                    // On a tile, as the official guide sets them, so a dark logo still shows.
                     ChannelLogo(channel: channel)
-                        .frame(width: Theme.px(56), height: Theme.px(36))
-                    VStack(alignment: .leading, spacing: Theme.px(1)) {
-                        if let number = channel.channelNumber {
-                            Text(number).font(Theme.font(Theme.xs, .medium)).foregroundStyle(Theme.gray400)
-                        }
-                        Text(channel.name ?? "").font(Theme.font(Theme.sm, .medium)).lineLimit(1)
-                    }
+                        .padding(Theme.px(4))
+                        .frame(width: Theme.px(56), height: Theme.px(42))
+                        .background(RoundedRectangle(cornerRadius: Theme.px(6), style: .continuous).fill(Color.black.opacity(0.3)))
+                    Text(channel.name ?? "").font(Theme.font(Theme.sm, .semibold)).lineLimit(2)
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, Theme.px(10))
@@ -659,6 +1018,52 @@ private struct GuideChannel: View {
             }
         }
         .buttonStyle(RowStyle(radius: Theme.px(8)))
+        .css("guide-channel")
+    }
+}
+
+/// "No guide for this channel": one cell as wide as the guide shows, kept beside the channels
+/// wherever the guide is scrolled to, which plays the channel, as the web app's guide does. Without
+/// it a channel with no programmes has nothing to land on, and moving down skips its row. Laid
+/// out at the scrolled place rather than offset there, so landing on it doesn't scroll the guide.
+private struct GuideEmptyCell: View {
+    @ObservedObject var scrolled: GuideScroll
+    let layout: GuideLayout
+    let focus: GuideFocus
+    let row: Int
+    let channel: Item
+    let action: () -> Void
+
+    var body: some View {
+        let start = min(max(0, scrolled.offset.x), max(layout.width - Theme.px(200), 0))
+        let width = min(max(scrolled.width, Theme.px(200)), layout.width - start)
+        HStack(spacing: 0) {
+            Color.clear.frame(width: start, height: GuideView.rowHeight)
+            Button(action: action) {
+                Focused { isFocused in
+                    // The channel's own name across its row, as the official guide fills one.
+                    Text(verbatim: channel.name ?? "")
+                        .font(Theme.font(Theme.sm, .medium))
+                        .lineLimit(1)
+                        .accessibilityHint(L("No guide for this channel"))
+                        .foregroundStyle(Theme.gray400)
+                        .padding(.horizontal, Theme.px(12))
+                        .frame(width: max(width - GuideView.gap, Theme.px(4)), height: GuideView.rowHeight, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: Theme.px(8), style: .continuous).fill(Color.white.opacity(0.05))
+                        )
+                        // Nothing to describe above the grid.
+                        .onChange(of: isFocused) { _, on in
+                            if on {
+                                focus.lock.focused(row: row)
+                                focus.programme = nil
+                                focus.channel = channel
+                            }
+                        }
+                }
+            }
+            .buttonStyle(RowStyle(radius: Theme.px(8)))
+        }
     }
 }
 
@@ -666,11 +1071,14 @@ private struct GuideChannel: View {
 private struct GuideRow: View {
     @EnvironmentObject private var prefs: Preferences
     @ObservedObject private var reminders = LiveReminders.shared
+    let row: Int
     let channel: Item
     let programmes: [Item]
     let layout: GuideLayout
     let now: Date
     let focus: GuideFocus
+    let scrolled: GuideScroll
+    @ObservedObject var columns: GuideColumns
     let play: (Item) -> Void
     let playFromStart: (Item) -> Void
 
@@ -691,7 +1099,19 @@ private struct GuideRow: View {
             let end = layout.x(programme.ends ?? window.end)
             guard end - start >= Theme.px(4) else { continue }
             if start > cursor { list.append(Segment(id: "gap-\(programme.id)", width: start - cursor)) }
-            list.append(Segment(id: programme.id, width: end - start, programme: programme))
+            // A programme running past either side of what shows takes only the part in sight, so a
+            // move up or down lands on what's already shown and the guide keeps its time, as the
+            // official guide does, rather than scrolling sideways to show the whole programme. One
+            // wholly out of sight keeps its full width, for a move left or right to scroll to it.
+            let shownFrom = columns.x, shownTo = columns.x + columns.width
+            let from = max(start, shownFrom), to = min(end, shownTo)
+            if columns.width > 0, to - from >= Theme.px(24), from > start || to < end {
+                if from > start { list.append(Segment(id: "before-\(programme.id)", width: from - start)) }
+                list.append(Segment(id: programme.id, width: to - from, programme: programme))
+                if to < end { list.append(Segment(id: "after-\(programme.id)", width: end - to)) }
+            } else {
+                list.append(Segment(id: programme.id, width: end - start, programme: programme))
+            }
             cursor = end
         }
         return list
@@ -704,11 +1124,7 @@ private struct GuideRow: View {
                 .fill(.white.opacity(0.02))
                 .frame(width: layout.width, height: GuideView.rowHeight)
             if segments.isEmpty {
-                Text(L("No guide for this channel"))
-                    .font(Theme.font(Theme.sm))
-                    .foregroundStyle(Theme.gray500)
-                    .padding(.horizontal, Theme.px(12))
-                    .frame(height: GuideView.rowHeight)
+                GuideEmptyCell(scrolled: scrolled, layout: layout, focus: focus, row: row, channel: channel) { play(channel) }
             }
             HStack(spacing: 0) {
                 ForEach(segments, id: \.id) { segment in
@@ -721,6 +1137,7 @@ private struct GuideRow: View {
             }
         }
         .frame(width: layout.width, height: GuideView.rowHeight, alignment: .topLeading)
+        .css("guide-row")
     }
 
     private func cell(_ programme: Item, width: CGFloat) -> some View {
@@ -748,29 +1165,36 @@ private struct GuideRow: View {
                                 if reminded { Image(systemName: "bell.fill").font(.system(size: Theme.px(10), weight: .semibold)).accessibilityLabel(L("Reminder")) }
                                 Text(programme.name ?? "").font(Theme.font(Theme.sm, .medium)).lineLimit(1)
                             }
-                            .opacity(ended && !kept ? 0.45 : 1)
+                            .opacity(ended && !kept && !isFocused ? 0.45 : 1)
                             if let begins = programme.starts {
-                                Text(prefs.time(begins)).font(Theme.font(Theme.xs)).foregroundStyle(Theme.gray400).lineLimit(1)
+                                Text(prefs.time(begins)).font(Theme.font(Theme.xs))
+                                    .foregroundStyle(isFocused ? Color.black.opacity(0.6) : Theme.gray400).lineLimit(1)
                             }
                         }
                         .padding(.horizontal, Theme.px(10))
                     }
                 }
+                .foregroundStyle(isFocused ? Color.black : Color.white)
                 .frame(width: max(width - GuideView.gap, Theme.px(4)), height: GuideView.rowHeight, alignment: .leading)
                 .background(
+                    // The official guide's: the programme with focus white, the rest grey.
                     RoundedRectangle(cornerRadius: Theme.px(8), style: .continuous)
-                        .fill(airing ? Theme.brand500.opacity(0.25) : Color.white.opacity(0.05))
+                        .fill(isFocused ? Color.white : airing ? Color.white.opacity(0.12) : Color.white.opacity(0.06))
                 )
+                .scaleEffect(isFocused ? 1.02 : 1)
+                .animation(.easeOut(duration: 0.12), value: isFocused)
                 .onChange(of: isFocused) { _, on in
+                    // Kept as focus leaves, so the panel above still says what its buttons play.
                     if on {
+                        focus.lock.focused(row: row)
                         focus.programme = programme
-                    } else if focus.programme?.id == programme.id {
-                        focus.programme = nil
+                        focus.channel = channel
                     }
                 }
             }
         }
-        .buttonStyle(RowStyle(radius: Theme.px(8)))
+        .buttonStyle(GuideCellStyle())
+        .css("guide-cell", ["data-airing": cssFlag(airing), "data-catchup": cssFlag(kept), "data-reminder": cssFlag(reminded)])
         .padding(.trailing, GuideView.gap)
     }
 }

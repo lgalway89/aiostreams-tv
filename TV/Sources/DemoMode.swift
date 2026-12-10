@@ -4,8 +4,8 @@ import SwiftUI
 /// the demo server (tools/demo-server) and opens one screen, so a simulator can photograph it
 /// without anyone holding a remote.
 ///
-///     -demoServer http://127.0.0.1:8096/jellyfin -demoScreen home|rail|title|movie|versions|player|settings|signin
-///     -demoItem <id>        the title a screen opens
+///     -demoServer http://127.0.0.1:8096/jellyfin -demoScreen home|rail|title|movie|versions|player|settings|signin|discover|loading
+///     -demoItem <id>        the title a screen opens, or the catalog Discover does
 ///     -demoUser Alex        who signs in
 ///
 /// Without `-demoServer` none of this runs.
@@ -14,6 +14,8 @@ enum DemoMode {
     static var screen: String { UserDefaults.standard.string(forKey: "demoScreen") ?? "home" }
     static var itemId: String? { UserDefaults.standard.string(forKey: "demoItem") }
     static var user: String { UserDefaults.standard.string(forKey: "demoUser") ?? "Alex" }
+    /// Custom CSS to apply on top of the synced settings', for trying the TV's styling.
+    static var css: String? { active ? UserDefaults.standard.string(forKey: "demoCss") : nil }
 
     static var active: Bool { server != nil }
 

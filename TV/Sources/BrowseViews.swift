@@ -13,10 +13,10 @@ extension View {
         navigationDestination(for: Route.self) { route in
             Group {
                 switch route {
-                case .item(let item): DetailView(item: item)
-                case .library(let view): LibraryView(view: view)
-                case .person(let person): PersonView(person: person)
-                case .playlist(let playlist): PlaylistView(playlist: playlist)
+                case .item(let item): DetailView(item: item).cssPage("item").artPage("item")
+                case .library(let view): LibraryView(view: view).cssPage("library").artPage("browse")
+                case .person(let person): PersonView(person: person).cssPage("person").artPage("browse")
+                case .playlist(let playlist): PlaylistView(playlist: playlist).cssPage("playlists").artPage("other")
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
@@ -71,6 +71,7 @@ struct PageTitle: View {
 
     var body: some View {
         Text(text)
+            .css("page-title")
             .font(Theme.font(Theme.xl3, .bold))
             .frame(maxWidth: .infinity, alignment: .leading)
             .pagePadding()
@@ -99,20 +100,24 @@ struct ItemRow: View {
     }
 
     var body: some View {
+        // Landscape when most of its art is, as a row of collections may be.
+        let landscape = !row.wide && Item.landscape(row.items)
         VStack(alignment: .leading, spacing: Theme.px(12)) {
             Text(row.title)
+                .css("media-row-title")
                 .font(Theme.font(Theme.xl, .semibold))
                 .pagePadding()
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: Theme.px(16)) {
-                    ForEach(items) { item in
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                         // Posters in a row open into a preview; a grid's would push its columns out.
-                        PosterLink(item: item, wide: row.wide, previews: !row.wide,
+                        PosterLink(item: item, wide: row.wide, landscape: landscape, previews: !row.wide,
                                    dimmed: prefs.homeWatched == "dim" && item.userData?.played == true)
+                            .css("media-row-item", index: index + 1, count: items.count)
                     }
                     // The whole library, from the end of its row.
                     if let library = row.library {
-                        SeeAllCard(library: library, wide: row.wide)
+                        SeeAllCard(library: library, wide: row.wide || landscape)
                     }
                 }
                 .pagePadding()
@@ -121,6 +126,9 @@ struct ItemRow: View {
             .edgeToEdge()
         }
         .focusSection()
+        // A catalog's row is `view:` and its id, as on the web app's home page.
+        .css("media-row", ["data-row": row.library != nil ? "view:" + row.id : row.id,
+                           "data-shape": row.wide ? "wide" : landscape ? "landscape" : "poster"])
     }
 }
 
@@ -208,6 +216,11 @@ struct PosterLink: View {
     @EnvironmentObject private var prefs: Preferences
     let item: Item
     var wide: Bool = false
+    /// One of a row or grid drawn landscape, whose art is mostly landscape: its own landscape art
+    /// in a 16:9 card, without the name and year a still has.
+    var landscape: Bool = false
+    /// A landscape card as wide as a grid's column, whatever that is, and 16:9.
+    var fill = false
     /// Opens into a card preview when focus rests on it (Settings > Interface > Card previews).
     var previews = false
     /// A watched title in a Home row, faded back (Watched titles on Home: Dim).
@@ -220,11 +233,32 @@ struct PosterLink: View {
     }
 
     private var stillWide: Bool { wide || item.isEpisode }
+    /// The card's shape where it isn't a still: the row's landscape, else its own art's.
+    private var shape: Item.CardShape { landscape ? .landscape : item.cardShape }
     private var size: CGSize {
         let width = Self.width(prefs.posterSize)
-        let base = stillWide ? WideCard.size : CGSize(width: width, height: width * 1.5)
+        let base = stillWide || shape == .landscape ? WideCard.size
+            : CGSize(width: width, height: shape == .square ? width : width * 1.5)
         // Opened, the card is as tall as the poster and as wide as a 16:9 picture that tall.
         return opened ? CGSize(width: base.height * 16 / 9, height: base.height) : base
+    }
+
+    /// The card's `data-ui` names' start, as the web app's cards (components/media/cards.tsx).
+    private var cssName: String { stillWide ? "wide-card" : "poster-card" }
+
+    /// The card's attributes, as Custom CSS matches them.
+    private var cssAttributes: [String: String?] {
+        let watched = cssFlag(item.userData?.played == true)
+        let inProgress = cssFlag((item.userData?.playedPercentage ?? 0) > 0)
+        if stillWide { return ["data-watched": watched, "data-in-progress": inProgress] }
+        let shapeName: String
+        switch shape {
+        case .poster: shapeName = "poster"
+        case .landscape: shapeName = "landscape"
+        case .square: shapeName = "square"
+        }
+        return ["data-shape": shapeName, "data-type": item.type, "data-watched": watched,
+                "data-favourite": cssFlag(item.userData?.isFavorite == true), "data-in-progress": inProgress]
     }
 
     /// Movies, shows and episodes preview; a collection's card already shows all it has.
@@ -234,47 +268,55 @@ struct PosterLink: View {
 
     private var imageURL: URL? {
         guard let client = session.client else { return nil }
-        return stillWide ? client.still(item, height: Int(size.height * 2)) : client.poster(item, height: Int(size.height * 2))
+        return stillWide ? client.still(item, height: Int(size.height * 2))
+            : client.card(item, shape: shape, height: Int(size.height * 2))
     }
 
     /// The poster itself, with its unwatched count, watched mark and progress.
     @ViewBuilder private var face: some View {
-            ZStack(alignment: .topTrailing) {
-                if opened {
-                    CardPreview(item: item, size: size)
-                } else {
-                    RemoteImage(url: imageURL)
-                        .frame(width: size.width, height: size.height)
-                        .opacity(dimmed && !focused ? 0.4 : 1)
-                }
-                if item.isSeries, let left = item.userData?.unplayedItemCount, left > 0, item.userData?.played != true {
-                    Text(String(left))
-                        .font(Theme.font(Theme.xs, .semibold))
-                        .padding(.horizontal, Theme.px(8))
-                        .padding(.vertical, Theme.px(2))
-                        .background(Capsule().fill(Theme.brand500))
-                        .padding(Theme.px(8))
-                }
-                if item.userData?.played == true {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: Theme.px(18)))
-                        .foregroundStyle(.white, Theme.brand500)
-                        .padding(Theme.px(8))
-                }
-            }
-            .overlay(alignment: .bottom) {
-                if let progress = item.userData?.playedPercentage, progress > 0, item.userData?.played != true {
-                    GeometryReader { geometry in
-                        ZStack(alignment: .leading) {
-                            Rectangle().fill(.white.opacity(0.25))
-                            Rectangle().fill(Theme.brand500).frame(width: geometry.size.width * progress / 100)
-                        }
+                ZStack(alignment: .topTrailing) {
+                    if opened {
+                        CardPreview(item: item, size: size)
+                    } else if fill {
+                        RemoteImage(url: imageURL).css("artwork")
+                            .opacity(dimmed && !focused ? 0.4 : 1)
+                    } else {
+                        RemoteImage(url: imageURL)
+                            .css("artwork")
+                            .frame(width: size.width, height: size.height)
+                            .opacity(dimmed && !focused ? 0.4 : 1)
                     }
-                    .frame(height: Theme.px(4))
+                    if item.isSeries, let left = item.userData?.unplayedItemCount, left > 0, item.userData?.played != true {
+                        Text(String(left))
+                            .font(Theme.font(Theme.xs, .semibold))
+                            .padding(.horizontal, Theme.px(8))
+                            .padding(.vertical, Theme.px(2))
+                            .background(Capsule().fill(Theme.brand500))
+                            .css("unwatched-count")
+                            .padding(Theme.px(8))
+                    }
+                    if item.userData?.played == true {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: Theme.px(18)))
+                            .foregroundStyle(.white, Theme.brand500)
+                            .css("watched-badge")
+                            .padding(Theme.px(8))
+                    }
                 }
-            }
-            .frame(width: size.width, height: size.height)
-            .clipShape(RoundedRectangle(cornerRadius: Theme.px(8), style: .continuous))
+                .overlay(alignment: .bottom) {
+                    if let progress = item.userData?.playedPercentage, progress > 0, item.userData?.played != true {
+                        GeometryReader { geometry in
+                            ZStack(alignment: .leading) {
+                                Rectangle().fill(.white.opacity(0.25))
+                                Rectangle().fill(Theme.brand500).css("progress-bar-fill").frame(width: geometry.size.width * progress / 100)
+                            }
+                        }
+                        .frame(height: Theme.px(4))
+                        .css("progress-bar")
+                    }
+                }
+                .cardFrame(fill ? nil : size)
+                .css(cssName + "-image", clip: Theme.px(8))
     }
 
     var body: some View {
@@ -305,19 +347,35 @@ struct PosterLink: View {
             VStack(alignment: .leading, spacing: Theme.px(2)) {
                 if lines.contains("title") {
                     Text(item.isEpisode ? (item.seriesName ?? item.displayTitle) : (item.name ?? ""))
+                        .css(cssName + "-title")
                         .font(Theme.font(Theme.sm, .medium))
                         .lineLimit(1)
                 }
                 let second = item.isEpisode ? item.displayTitle : item.productionYear.map(String.init)
                 if lines.contains("year"), let second {
                     Text(second)
+                        .css(cssName + "-subtitle")
                         .font(Theme.font(Theme.xs))
                         .foregroundStyle(Theme.gray400)
                         .lineLimit(1)
                 }
             }
+            .css(cssName + "-text")
             .padding(.horizontal, Theme.px(2))
-            .frame(width: size.width, alignment: .leading)
+            .frame(width: fill ? nil : size.width, alignment: .leading)
+            .frame(maxWidth: fill ? .infinity : nil, alignment: .leading)
+        }
+        .css(cssName, cssAttributes, focused: focused)
+    }
+}
+
+private extension View {
+    /// A card's set size, or, with none, the width it's offered at 16:9.
+    @ViewBuilder func cardFrame(_ size: CGSize?) -> some View {
+        if let size {
+            frame(width: size.width, height: size.height)
+        } else {
+            frame(maxWidth: .infinity).aspectRatio(16 / 9, contentMode: .fit)
         }
     }
 }
@@ -379,17 +437,33 @@ struct PosterGrid: View {
         return Array(repeating: GridItem(.fixed(size), spacing: Theme.px(16)), count: max(count, 1))
     }
 
+    /// Landscape when most of its art is, as a grid of collections may be.
+    private var landscape: Bool { Item.landscape(items) }
+
+    /// Landscape cards across the page, as many as the web app's grid at a large screen for the
+    /// poster size (components/media/media-row.tsx GRID_COLUMNS): five, four or three. The columns
+    /// share whatever width the page gives the grid, which is less than the screen beside the rail.
+    private var wideColumns: [GridItem] {
+        if fitting {
+            let size = WideCard.size.width
+            return [GridItem(.adaptive(minimum: size, maximum: size), spacing: Theme.px(16))]
+        }
+        let count = prefs.posterSize == "small" ? 5 : prefs.posterSize == "large" ? 3 : 4
+        return Array(repeating: GridItem(.flexible(), spacing: Theme.px(16), alignment: .top), count: count)
+    }
+
     var body: some View {
         LazyVGrid(
-            columns: columns,
+            columns: landscape ? wideColumns : columns,
             alignment: .leading,
             spacing: Theme.px(28)
         ) {
             ForEach(items) { item in
-                PosterLink(item: item)
+                PosterLink(item: item, landscape: landscape, fill: landscape && !fitting)
                     .onAppear { if item.id == items.last?.id { onLast?() } }
             }
         }
+        .css("card-grid", ["data-shape": landscape ? "wide" : "poster", "data-size": prefs.posterSize])
         .pagePadding()
         .padding(.vertical, Theme.px(16))
     }
@@ -397,33 +471,348 @@ struct PosterGrid: View {
 
 // MARK: - Discover
 
-struct LibrariesView: View {
+/// The kinds Discover's tabs switch between, by the catalog type that holds each.
+enum DiscoverKind: String, CaseIterable {
+    case movie = "Movie", series = "Series", boxSet = "BoxSet"
+
+    var collectionType: String {
+        switch self {
+        case .movie: return "movies"
+        case .series: return "tvshows"
+        case .boxSet: return "boxsets"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .movie: return L("Movies")
+        case .series: return L("Shows")
+        case .boxSet: return L("Collections")
+        }
+    }
+
+    init?(_ view: Item?) {
+        guard let match = Self.allCases.first(where: { $0.collectionType == view?.collectionType }) else { return nil }
+        self = match
+    }
+
+    /// The catalog last browsed for this kind on this device, as the web app keeps it.
+    var lastCatalog: String? {
+        get { UserDefaults.standard.string(forKey: "discover.catalog.\(rawValue)") }
+        nonmutating set { UserDefaults.standard.set(newValue, forKey: "discover.catalog.\(rawValue)") }
+    }
+}
+
+/// The web app's Discover page (app/discover/page.tsx): a catalog's posters, with its kind as tabs,
+/// a catalog picker, its genres and the watched filter.
+struct DiscoverView: View {
     @EnvironmentObject private var session: Session
     @State private var views: [Item] = []
+    @State private var viewsLoaded = false
+    @State private var viewId: String?
+    @State private var kind: DiscoverKind = .movie
+    @State private var genres: [Item] = []
+    /// The genre by name, which carries from one catalog to another; nil is All.
+    @State private var genre: String?
+    @State private var genresFor: String?
+    @State private var filter: ItemFilter?
+    @State private var sort: SortKey = .name
+    @State private var descending = false
+    @State private var items: [Item] = []
+    @State private var total = Int.max
+    @State private var loading = false
+    @State private var failed = false
+    /// Which request the items on show answer, so a slow page of an earlier one is dropped.
+    @State private var generation = 0
+
+    private static let page = 60
+    private static let lastViewKey = "discover.catalog"
+
+    private var view: Item? { views.first { $0.id == viewId } }
+    private var untyped: Bool { views.contains { DiscoverKind($0) == nil } }
+
+    /// This kind's catalogs, the untyped ones that hold it too, and the one on show.
+    private var siblings: [Item] {
+        views.filter { v in
+            DiscoverKind(v) == kind || (DiscoverKind(v) == nil && kind != .boxSet) || v.id == viewId
+        }
+    }
+
+    private var offered: [DiscoverKind] {
+        DiscoverKind.allCases.filter { k in
+            k == kind || views.contains { DiscoverKind($0) == k } || (untyped && k != .boxSet)
+        }
+    }
+
+    private var required: Bool { view?.aiostreams?.genreRequired == true }
+    private var opening: Item? { genres.first { $0.name == "None" } ?? (required ? genres.first : nil) }
+    private var pickable: [Item] { genres.filter { $0.name != "None" } }
+    /// A catalog that needs a genre and lacks None has no All.
+    private var withAll: Bool { !required || opening?.name == "None" }
+    private var genreItem: Item? {
+        if let genre { return genres.first { $0.name?.lowercased() == genre.lowercased() } }
+        return opening
+    }
+    private var genreAsPills: Bool {
+        let names = pickable.map { $0.name ?? "" }
+        return names.count <= 12 && names.reduce(0) { $0 + $1.count } <= 120
+    }
+
+    private var filters: [ItemFilter] { session.isStock ? ItemFilter.allCases : [.unplayed] }
+
+    /// What the grid shows; a change starts it again from the top.
+    private var query: String {
+        "\(viewId ?? "")|\(kind.rawValue)|\(genresFor == viewId ? genreItem?.id ?? "" : "-")|\(filter?.rawValue ?? "")|\(sort.rawValue)|\(descending)"
+    }
 
     var body: some View {
         ScrollView {
-            PageTitle(text: L("Discover"))
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: Theme.px(16)), count: 4), spacing: Theme.px(16)) {
-                ForEach(views) { view in
-                    NavigationLink(value: Route.library(view)) {
-                        Text(view.name ?? L("Library"))
+            VStack(alignment: .leading, spacing: Theme.px(16)) {
+                if viewsLoaded && views.isEmpty {
+                    PageTitle(text: L("Discover"))
+                    Text(L("Nothing here."))
+                        .foregroundStyle(Theme.gray400)
+                        .pagePadding()
+                        .focusable()
+                } else {
+                    header
+                    controls
+                    if failed {
+                        Text(L("Could not load this catalog"))
                             .font(Theme.font(Theme.lg, .semibold))
-                            .multilineTextAlignment(.center)
-                            .padding(Theme.px(16))
-                            .frame(maxWidth: .infinity, minHeight: Theme.px(96))
+                            .pagePadding()
+                            .focusable()
+                    } else {
+                        PosterGrid(items: items) { Task { await more() } }
+                        if loading { ProgressView().frame(maxWidth: .infinity) }
+                        if !loading && total != Int.max && items.isEmpty {
+                            Text(L("Nothing here."))
+                                .foregroundStyle(Theme.gray400)
+                                .pagePadding()
+                                .focusable()
+                        }
                     }
-                    .buttonStyle(RowStyle())
                 }
             }
-            .pagePadding()
-            .padding(.vertical, pageMargin)
+            .padding(.bottom, pageMargin)
         }
         .edgeToEdge()
-        .task {
-            guard let client = session.client, let userId = session.userId, views.isEmpty else { return }
-            let result: ItemsResult? = try? await client.get("/UserViews", ["userId": userId])
-            views = (result?.items ?? []).filter(isBrowsable)
+        .task { await loadViews() }
+        .task(id: viewId) { await loadGenres() }
+        .task(id: query) {
+            guard viewId != nil, genresFor == viewId else { return }
+            await reload()
+        }
+    }
+
+    // MARK: - Header
+
+    /// The catalog's name with its type beside it, and its pickers at the far side.
+    private var header: some View {
+        HStack(alignment: .center, spacing: Theme.px(12)) {
+            Text(view?.name ?? L("Discover"))
+                .css("page-title")
+                .font(Theme.font(Theme.xl3, .bold))
+                .lineLimit(1)
+            if let label = DiscoverKind(view)?.title {
+                Text(label)
+                    .css("discover-label")
+                    .font(Theme.font(Theme.lg))
+                    .foregroundStyle(Theme.gray400)
+            }
+            // A catalog's total is a guess until it has been read to the end.
+            if filter == nil, total != Int.max, session.isStock || items.count >= total {
+                Text(L("%ld titles", total))
+                    .css("discover-count")
+                    .font(Theme.font(Theme.sm))
+                    .foregroundStyle(Theme.gray400)
+            }
+            Spacer(minLength: Theme.px(16))
+            HStack(spacing: Theme.px(8)) {
+                if siblings.count > 1 { catalogPicker }
+                if !pickable.isEmpty && !genreAsPills { genreMenu }
+            }
+        }
+        .pagePadding()
+        .padding(.top, Theme.px(40))
+        .focusSection()
+    }
+
+    private var catalogPicker: some View {
+        Menu {
+            ForEach(siblings) { v in
+                Button { open(v.id, kind: DiscoverKind(v) ?? (kind == .boxSet ? .movie : kind)) } label: {
+                    if v.id == viewId { Label(v.name ?? "", systemImage: "checkmark") } else { Text(v.name ?? "") }
+                }
+            }
+        } label: {
+            Label(view?.name ?? L("Catalog"), systemImage: "chevron.down")
+                .labelStyle(TrailingIconLabel())
+        }
+        .buttonStyle(SoftPillStyle())
+        .css("catalog-picker")
+    }
+
+    /// A long list of genres, years or services, which pills would run on for.
+    private var genreMenu: some View {
+        Menu {
+            if withAll {
+                Button { genre = nil } label: {
+                    if genreName == nil { Label(L("All"), systemImage: "checkmark") } else { Text(L("All")) }
+                }
+            }
+            ForEach(pickable) { g in
+                Button { genre = g.name } label: {
+                    if genreName == g.name { Label(g.name ?? "", systemImage: "checkmark") } else { Text(g.name ?? "") }
+                }
+            }
+        } label: {
+            Label(genreName ?? L("All"), systemImage: "chevron.down")
+                .labelStyle(TrailingIconLabel())
+        }
+        .buttonStyle(SoftPillStyle(selected: genreName != nil))
+        .css("genre-picker")
+    }
+
+    /// The genre picked, or the one the catalog opens with when it has no All.
+    private var genreName: String? { genre ?? (withAll ? nil : opening?.name) }
+
+    // MARK: - Tabs and pills
+
+    private var controls: some View {
+        VStack(alignment: .leading, spacing: Theme.px(4)) {
+            if offered.count > 1 {
+                HStack(spacing: Theme.px(4)) {
+                    ForEach(offered, id: \.self) { k in
+                        Button(k.title) { switchKind(k) }
+                            .buttonStyle(SoftPillStyle(selected: k == kind))
+                            .css("pill-tab", ["data-selected": cssFlag(k == kind)])
+                    }
+                }
+                .css("pill-tabs", ["data-name": "discover-type"])
+                .padding(Theme.px(4))
+                .background(Capsule().fill(Color.white.opacity(0.06)))
+                .pagePadding()
+                .padding(.vertical, Theme.px(4))
+                .focusSection()
+            }
+            if !pickable.isEmpty && genreAsPills {
+                ScrollView(.horizontal) {
+                    HStack(spacing: Theme.px(8)) {
+                        if withAll {
+                            Button(L("All")) { genre = nil }
+                                .buttonStyle(SoftPillStyle(selected: genreName == nil))
+                                .css("genre-pill", ["data-selected": cssFlag(genreName == nil)])
+                        }
+                        ForEach(pickable) { g in
+                            Button(g.name ?? "") { genre = g.name }
+                                .buttonStyle(SoftPillStyle(selected: genreName == g.name))
+                                .css("genre-pill", ["data-selected": cssFlag(genreName == g.name)])
+                        }
+                    }
+                    .css("genre-pills")
+                    .pagePadding()
+                    .padding(.vertical, Theme.px(8))
+                }
+                .scrollClipDisabled()
+                .focusSection()
+            }
+            SortFilterBar(filters: filters, filter: $filter,
+                          sorts: session.isStock ? SortKey.allCases : [], sort: $sort, descending: $descending)
+        }
+        .css("discover-filters")
+    }
+
+    // MARK: - Choosing
+
+    private func open(_ id: String, kind next: DiscoverKind) {
+        if id != viewId {
+            filter = nil
+            items = []
+            total = Int.max
+        }
+        kind = next
+        viewId = id
+    }
+
+    /// The catalog of the same name in the other kind when there is one, else this catalog filtered
+    /// when it holds both, else the one of that kind last browsed.
+    private func switchKind(_ next: DiscoverKind) {
+        guard next != kind else { return }
+        if let sibling = views.first(where: { $0.name == view?.name && DiscoverKind($0) == next && $0.id != viewId }) {
+            return open(sibling.id, kind: next)
+        }
+        if view != nil && DiscoverKind(view) == nil { return open(viewId!, kind: next) }
+        if items.contains(where: { $0.type == next.rawValue }) { return open(viewId!, kind: next) }
+        let target = views.first { $0.id == next.lastCatalog && DiscoverKind($0) == next }
+            ?? views.first { DiscoverKind($0) == next }
+        if let target { open(target.id, kind: next) }
+    }
+
+    // MARK: - Loading
+
+    private func loadViews() async {
+        guard !viewsLoaded, let client = session.client, let userId = session.userId else { return }
+        let result: ItemsResult? = try? await client.get("/UserViews", ["userId": userId])
+        views = (result?.items ?? []).filter(isBrowsable)
+        viewsLoaded = true
+        // The catalog last browsed on this device, or the first.
+        let last = UserDefaults.standard.string(forKey: Self.lastViewKey)
+        if let target = views.first(where: { $0.id == last }) ?? views.first {
+            open(target.id, kind: DiscoverKind(target) ?? .movie)
+        }
+    }
+
+    private func loadGenres() async {
+        guard let viewId, let client = session.client, let userId = session.userId else { return }
+        let result: ItemsResult? = try? await client.get("/Genres", ["userId": userId, "ParentId": viewId])
+        guard !Task.isCancelled else { return }
+        genres = result?.items ?? []
+        // A genre carried from another catalog is dropped when this one lacks it.
+        if let genre, !genres.contains(where: { $0.name?.lowercased() == genre.lowercased() }) { self.genre = nil }
+        genresFor = viewId
+    }
+
+    private func reload() async {
+        guard let viewId else { return }
+        UserDefaults.standard.set(viewId, forKey: Self.lastViewKey)
+        kind.lastCatalog = viewId
+        generation += 1
+        items = []
+        total = Int.max
+        failed = false
+        loading = false
+        await more()
+    }
+
+    private func more() async {
+        guard !loading, items.count < total, let viewId, let client = session.client,
+              let userId = session.userId else { return }
+        let asked = generation
+        loading = true
+        defer { if asked == generation { loading = false } }
+        let types = view.map { DiscoverKind($0) == kind ? libraryTypes($0) : kind.rawValue } ?? kind.rawValue
+        do {
+            let result: ItemsResult = try await client.get("/Items", [
+                "userId": userId,
+                "ParentId": viewId,
+                "StartIndex": String(items.count),
+                "Limit": String(Self.page),
+                "IncludeItemTypes": types,
+                "GenreIds": genreItem?.id,
+                "Recursive": "true",
+                "EnableTotalRecordCount": "true",
+                "Filters": filter?.jellyfin,
+                "SortBy": session.isStock ? sort.fields : nil,
+                "SortOrder": session.isStock ? (descending ? "Descending" : "Ascending") : nil,
+            ])
+            guard asked == generation else { return }
+            let page = result.items ?? []
+            items.append(contentsOf: page.filter { new in !items.contains { $0.id == new.id } })
+            total = page.isEmpty ? items.count : (result.totalRecordCount ?? Int.max)
+        } catch {
+            guard asked == generation, !Task.isCancelled else { return }
+            if items.isEmpty { failed = true } else { total = items.count }
         }
     }
 }
@@ -574,7 +963,7 @@ struct SearchView: View {
     private func grid(in edges: Edge.Set) -> some View {
         ScrollView {
             // Live TV channels the search finds (server v2.38), which play rather than open a page.
-            let channels = results.filter(\.isChannel)
+            let channels = prefs.liveTv == "off" ? [] : results.filter(\.isChannel)
             if !channels.isEmpty {
                 VStack(alignment: .leading, spacing: Theme.px(8)) {
                     Text(L("Channels")).font(Theme.font(Theme.xl, .semibold)).pagePadding()
@@ -616,6 +1005,7 @@ struct SearchView: View {
                 Text(L("No results for “%@”.", "\(term)")).font(Theme.font(Theme.base)).foregroundStyle(Theme.gray400)
             }
         }
+        .css("search-results")
         // Edge to edge across, but under the full keyboard, which takes the top of the screen:
         // ignoring that inset or drawing past the scroll view put results behind it. The grid
         // keyboard takes the left instead, so then only the right is ignored.
@@ -636,7 +1026,7 @@ struct SearchView: View {
             "userId": userId,
             "SearchTerm": term,
             "Recursive": "true",
-            "IncludeItemTypes": "Movie,Series,TvChannel",
+            "IncludeItemTypes": prefs.liveTv == "off" ? "Movie,Series" : "Movie,Series,TvChannel",
             "Limit": "48",
         ])
         if !Task.isCancelled { results = result?.items ?? [] }

@@ -34,6 +34,19 @@ final class PlayerChannel {
     private var loadedURL: String?
     /// The headers the title loaded with, which reading its subtitle index needs too.
     private var loadedHeaders: [String: String] = [:]
+    /// The page's last load, which a source that fabricates byte ranges is loaded again from.
+    private var lastLoad: [String: Any]?
+    /// A catch-up archive read straight through, and how far into the programme the session
+    /// playing it starts: the page's positions are the programme's, the engine's from that start.
+    private var archive: CatchUpArchive?
+    private var archiveOffset: Double = 0
+    /// Seek bar pictures past what the session holds, from a reader of their own on the same
+    /// source, as the official apps make theirs over a second connection. Not for live or a
+    /// catch-up archive, which can't be read from anywhere but their start.
+    private var frames: FrameExtractor?
+    private var framesAllowed = false
+    /// The web app's Sound settings: the channel cap, dialogue boost, night mode and binaural.
+    private var shaping = AudioShaping()
     private var indexTask: Task<[SubtitleIndex.Timeline]?, Never>?
     private var lineWatch: Task<Void, Never>?
     private var wantsPaused = false
@@ -46,6 +59,16 @@ final class PlayerChannel {
     /// Where each added subtitle came from, by its track id.
     private var subtitleURLs: [Int: String] = [:]
     private var subtitleFiles = 0
+    /// The languages a stream's own AVPlayer subtitles are picked from, once, as they arrive.
+    private var nativePickLanguages: [String] = []
+    /// The user's subtitle types, best first (normal, sdh, forced, signs).
+    private var nativePickTypes: [String] = []
+    private var nativePicked = false
+    /// AVPlayer's own subtitle lines, read for the overlay.
+    private lazy var captions = NativeCaptions { [weak self] cues in
+        guard let self, self.engine.videoRoute == .remoteBypass else { return }
+        self.overlay.setCues(cues)
+    }
     private var thumbnailBusy = false
     private var wantedThumbnail: (url: String, positionMs: Double)?
     private var thumbnailCount = 0
@@ -79,26 +102,38 @@ final class PlayerChannel {
             .store(in: &bag)
         engine.$duration.removeDuplicates()
             .sink { [weak self] duration in
-                guard duration > 0 else { return }
-                self?.state(["durationMs": JSON.finite(duration * 1000)])
+                guard let self, duration > 0 else { return }
+                self.state(["durationMs": JSON.finite((self.archive?.length ?? duration) * 1000)])
             }
             .store(in: &bag)
         engine.clock.$currentTime
             .throttle(for: .milliseconds(250), scheduler: RunLoop.main, latest: true)
             .sink { [weak self] seconds in
                 guard let self, self.loadedURL != nil else { return }
-                self.state(["positionMs": JSON.finite(seconds * 1000)])
+                self.state(["positionMs": JSON.finite((seconds + self.archiveOffset) * 1000)])
             }
             .store(in: &bag)
         engine.$residentRanges
             .throttle(for: .seconds(1), scheduler: RunLoop.main, latest: true)
             .sink { [weak self] ranges in
-                self?.state(["buffered": ranges.map { ["startMs": JSON.finite($0.lowerBound * 1000), "endMs": JSON.finite($0.upperBound * 1000)] }])
+                guard let self else { return }
+                let shift = self.archiveOffset
+                self.state(["buffered": ranges.map { ["startMs": JSON.finite(($0.lowerBound + shift) * 1000), "endMs": JSON.finite(($0.upperBound + shift) * 1000)] }])
             }
             .store(in: &bag)
         Publishers.CombineLatest(engine.$audioTracks, engine.$subtitleTracks)
             .debounce(for: .milliseconds(50), scheduler: RunLoop.main)
-            .sink { [weak self] _, _ in self?.sendTracks() }
+            .sink { [weak self] _, _ in
+                self?.pickNativeSubtitle()
+                self?.sendTracks()
+            }
+            .store(in: &bag)
+        // A stream whose subtitles AVPlayer would draw itself: its lines are read off the item and
+        // drawn in the overlay, in the page's style, AVPlayer's own rendering held back.
+        // Only there: elsewhere AVPlayer's rendering is what Picture in Picture shows.
+        Publishers.CombineLatest(engine.$currentAVPlayerItem, engine.$videoRoute)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] item, route in self?.captions.attach(to: route == .remoteBypass ? item : nil) }
             .store(in: &bag)
         engine.$activeAudioTrackIndex.removeDuplicates()
             .sink { [weak self] index in self?.state(["audio": JSON.id(index)]) }
@@ -112,6 +147,7 @@ final class PlayerChannel {
         engine.$subtitleCues
             .sink { [weak self] cues in self?.overlay.setCues(cues) }
             .store(in: &bag)
+        overlay.follow(engine, into: &bag)
         engine.clock.$sourceTime
             .sink { [weak self] seconds in self?.overlay.setTime(seconds) }
             .store(in: &bag)
@@ -149,6 +185,7 @@ final class PlayerChannel {
         case .ended:
             end("eof", error: nil)
         case .error(let message):
+            if loadSequentially() { return }
             end("error", error: message)
         @unknown default:
             break
@@ -164,6 +201,39 @@ final class PlayerChannel {
 
     private func event(_ name: String) {
         send(["type": "player-event", "name": name])
+    }
+
+    /// The engine's seek, or for a catch-up archive read straight through, where the session can't
+    /// reach: the archive asked for again from that minute.
+    private func seek(to seconds: Double, exact: Bool) {
+        guard let archive, var message = lastLoad else {
+            Task { await engine.seek(to: seconds, exact: exact) }
+            return
+        }
+        let local = seconds - archiveOffset
+        // What the session holds up to where it has read lands from its cache.
+        if local >= 0, let held = engine.residentRanges.last, held.contains(local) {
+            Task { await engine.seek(to: local, exact: exact) }
+            return
+        }
+        let offset = archive.offset(for: seconds)
+        AppLog.info("player", "catch-up: reopening the archive \(Int(offset))s in")
+        message["url"] = archive.address(from: offset)
+        message["archiveOffsetS"] = offset
+        message["sequential"] = true
+        message["startMs"] = 0
+        load(message)
+    }
+
+    /// Once per title: a source the engine found fabricating byte ranges, loaded again to read
+    /// straight through. True when it did.
+    private func loadSequentially() -> Bool {
+        guard engine.errorInfo?.kind == .sourceFabricatesRanges, !ended, var message = lastLoad,
+              JSON.flag(message["sequential"]) != true, JSON.flag(message["live"]) != true else { return false }
+        AppLog.warn("player", "origin fabricates ranges; loading again as sequential")
+        message["sequential"] = true
+        load(message)
+        return true
     }
 
     private func end(_ reason: String, error: String?) {
@@ -198,6 +268,51 @@ final class PlayerChannel {
         return json
     }
 
+    /// On a remote HLS stream the subtitles are AVPlayer's renditions, listed once its playlist is
+    /// read and left unpicked by the user's languages. With subtitles set to Always, the
+    /// first in the user's languages is picked as they arrive; a choice in the player replaces it.
+    private func pickNativeSubtitle() {
+        guard !nativePicked, !nativePickLanguages.isEmpty, engine.videoRoute == .remoteBypass,
+              !engine.subtitleTracks.isEmpty else { return }
+        nativePicked = true
+        guard engine.activeSubtitleTrackIndex == nil else { return }
+        // The user's types, best first, as the web app ranks them; forced-only tracks never lead.
+        let order = nativePickTypes.isEmpty ? ["normal", "sdh", "forced", "signs"] : nativePickTypes
+        func rank(_ track: TrackInfo) -> Int {
+            let type = Self.subtitleType(track)
+            return type == "forced" ? order.count + 1 : (order.firstIndex(of: type) ?? order.count)
+        }
+        for wanted in nativePickLanguages.map(Self.languageKey) {
+            let matching = engine.subtitleTracks.filter { $0.language.map(Self.languageKey) == wanted }
+            if let track = matching.min(by: { rank($0) < rank($1) }), !track.isForced {
+                AppLog.info("subtitles", "picked the stream's \(track.language ?? "?") \(Self.subtitleType(track)) subtitles")
+                engine.selectSubtitleTrack(index: track.id)
+                return
+            }
+        }
+    }
+
+    /// A track's type as the web app tells them apart: forced, SDH (for the hard of hearing),
+    /// signs and songs, or normal.
+    static func subtitleType(_ track: TrackInfo) -> String {
+        let name = track.name.lowercased()
+        if track.isForced { return "forced" }
+        if track.isHearingImpaired || name.contains("sdh") || name.contains("hearing") || name.contains("cc") { return "sdh" }
+        if name.contains("sign") || name.contains("song") { return "signs" }
+        return "normal"
+    }
+
+    /// A language tag or code as one key, so "en", "eng" and "en-US" match, as do the
+    /// bibliographic codes Jellyfin keeps ("ger") and the terminology ones ("deu").
+    static func languageKey(_ tag: String) -> String {
+        let base = tag.lowercased().split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? ""
+        let bibliographic = ["ger": "de", "fre": "fr", "chi": "zh", "dut": "nl", "cze": "cs", "gre": "el", "per": "fa",
+                             "rum": "ro", "slo": "sk", "alb": "sq", "arm": "hy", "baq": "eu", "bur": "my", "geo": "ka",
+                             "ice": "is", "mac": "mk", "mao": "mi", "may": "ms", "tib": "bo", "wel": "cy"]
+        if let code = bibliographic[base] { return code }
+        return Locale.Language(identifier: base).languageCode?.identifier(.alpha2) ?? base
+    }
+
     private func sendTracks() {
         let tracks = engine.audioTracks.compactMap { trackJSON($0, type: "audio") }
             + engine.subtitleTracks.compactMap { trackJSON($0, type: "subtitle") }
@@ -227,8 +342,8 @@ final class PlayerChannel {
             "subtitle": JSON.id(engine.activeSubtitleTrackIndex),
         ]
         if loadedURL != nil {
-            full["positionMs"] = JSON.finite(engine.currentTime * 1000)
-            if engine.duration > 0 { full["durationMs"] = JSON.finite(engine.duration * 1000) }
+            full["positionMs"] = JSON.finite((engine.currentTime + archiveOffset) * 1000)
+            if engine.duration > 0 { full["durationMs"] = JSON.finite((archive?.length ?? engine.duration) * 1000) }
         }
         state(full)
         sendTracks()
@@ -251,7 +366,7 @@ final class PlayerChannel {
         case "player-seek":
             guard let ms = JSON.number(message["positionMs"]) else { break }
             let exact = (JSON.number(message["snapMs"]) ?? 0) <= 0
-            Task { await engine.seek(to: max(ms, 0) / 1000, exact: exact) }
+            seek(to: max(ms, 0) / 1000, exact: exact)
         case "player-subtitle-add": addSubtitle(message)
         case "subtitle-file": addSubtitleFile(message)
         case "player-style": style(message)
@@ -283,6 +398,7 @@ final class PlayerChannel {
             break
         case "player-settings":
             if let delay = JSON.number(message["audioDelayMs"]) { engine.setAudioDelay(delay / 1000) }
+            setShaping(message)
             if let on = JSON.flag(message["upscaling"]) { setUpscaling(on) }
         case "now-playing":
             nowPlaying.setItem(message["item"] as? [String: Any])
@@ -290,6 +406,21 @@ final class PlayerChannel {
             return false
         }
         return true
+    }
+
+    /// The Sound settings as the engine shapes audio, which a playing title takes up where it is.
+    private func setShaping(_ message: [String: Any]) {
+        let channels = ["stereo": 2, "5.1": 6, "7.1": 8][message["audioChannels"] as? String ?? "auto"]
+        let next = AudioShaping(
+            maxChannels: channels,
+            dialogueGainDB: JSON.number(message["dialogueBoost"]) ?? 0,
+            compressor: JSON.flag(message["nightMode"]) == true ? .night : nil,
+            binaural: JSON.flag(message["binaural"]) == true
+        )
+        guard next != shaping else { return }
+        shaping = next
+        AppLog.info("player", "audio shaping \(next.summary)")
+        if loadedURL != nil { engine.setAudioShaping(next) }
     }
 
     /// An http(s) address, or a finished download's file inside the app's downloads folder,
@@ -308,7 +439,7 @@ final class PlayerChannel {
     }
 
     private func load(_ message: [String: Any]) {
-        guard let text = message["url"] as? String, let url = Self.playable(text)
+        guard var text = message["url"] as? String, var url = Self.playable(text)
         else { return reject("only http(s) urls and downloaded files play") }
         let headers = (message["headers"] as? [String: Any] ?? [:]).compactMapValues { $0 as? String }
         let startMs = JSON.number(message["startMs"]) ?? 0
@@ -317,17 +448,59 @@ final class PlayerChannel {
         var options = LoadOptions()
         options.httpHeaders = headers
         options.isLive = JSON.flag(message["live"]) ?? false
+        // An origin that answers byte ranges with other bytes, as IPTV catch-up archives do, is
+        // read straight through from its start, its length taken from the server (AE#958).
+        let sequential = JSON.flag(message["sequential"]) == true && !options.isLive
+        let length = JSON.number(message["durationMs"]).flatMap { $0 > 0 ? $0 / 1000 : nil }
+        if let shifted = JSON.number(message["archiveOffsetS"]), archive != nil {
+            // A reopen of the same archive from a later minute.
+            archiveOffset = shifted
+        } else {
+            archive = sequential ? CatchUpArchive(text, length: length) : nil
+            archiveOffset = 0
+            if sequential {
+                AppLog.info("player", "catch-up address \(CatchUpArchive.describe(text)): \(archive == nil ? "not seekable" : "seekable by minute")")
+            }
+            // A place to start from is reached by asking for the archive from that minute.
+            if let archive, startMs > 0 {
+                archiveOffset = archive.offset(for: startMs / 1000)
+                if archiveOffset > 0, let shifted = Self.playable(archive.address(from: archiveOffset)) {
+                    text = archive.address(from: archiveOffset)
+                    url = shifted
+                } else {
+                    archiveOffset = 0
+                }
+            }
+        }
+        if sequential {
+            options.sequentialOrigin = true
+            options.declaredDurationSeconds = length.map { max($0 - archiveOffset, 1) }
+        }
         options.preferredAudioLanguages = JSON.strings(message["audioLanguages"])
+        options.audioShaping = shaping
+        // ASS and SSA events keep their markup, for libass to draw them as styled.
+        options.preserveASSMarkup = true
         // TrueHD Atmos and DTS:X with their heights, which iOS plays as Spatial Audio (OS 26 and later).
         options.objectAudioRendering = .render(.l714)
         // Anime upscaling: the page asks for it on a title it knows is anime, with its setting on.
         options.upscalesLowResolutionVideo = upscaling
         options.upscaleScaler = .lineArt
+        // AV1, VP9, VC-1 and the rest the device decodes itself reach an AirPlay TV as sound alone;
+        // with this, they're re-encoded with the hardware encoder so the picture goes too.
+        options.transcodesVideoForAirPlayReceiver = true
         // Forced-only and none leave full subtitles off; the page picks forced ones itself.
         if mode == "default" || mode == "always" || mode == "smart" {
             options.preferredSubtitleLanguages = JSON.strings(message["subtitleLanguages"])
         }
+        // A remote HLS stream's subtitles are AVPlayer's own, which arrive after the load and which
+        // the engine leaves unpicked: the first in the user's languages is picked once they do.
+        nativePickLanguages = mode == "always" ? JSON.strings(message["subtitleLanguages"]) : []
+        nativePickTypes = JSON.strings(message["subtitleTypes"])
+        nativePicked = false
 
+        if JSON.number(message["archiveOffsetS"]) == nil { lastLoad = message }
+        dropFrames()
+        framesAllowed = !options.isLive && !sequential
         generation += 1
         let current = generation
         loadTask?.cancel()
@@ -347,12 +520,14 @@ final class PlayerChannel {
         showVideo(true)
         mediaChanged()
         state(["idle": false])
-        AppLog.info("player", "load live=\(options.isLive) start=\(Int(startMs)) url=\(url.host ?? "?")")
+        AppLog.info("player", "load live=\(options.isLive) sequential=\(sequential) archive=\(archive != nil) from=\(Int(archiveOffset))s start=\(Int(startMs)) url=\(url.host ?? "?")")
 
         loadTask = Task { [weak self] in
             guard let self else { return }
             do {
-                try await self.engine.load(url: url, startPosition: startMs > 0 ? startMs / 1000 : nil, options: options)
+                // A straight read can't start partway.
+                let from = startMs > 0 && !sequential ? startMs / 1000 : nil
+                try await self.engine.load(url: url, startPosition: from, options: options)
                 guard current == self.generation else { return }
                 self.applyTransport()
                 self.event("loaded")
@@ -363,6 +538,7 @@ final class PlayerChannel {
                 // A newer load took its place.
             } catch {
                 guard current == self.generation else { return }
+                if self.loadSequentially() { return }
                 self.end("error", error: error.localizedDescription)
             }
         }
@@ -426,7 +602,15 @@ final class PlayerChannel {
         })
     }
 
+    private func dropFrames() {
+        let old = frames
+        frames = nil
+        framesAllowed = false
+        if let old { Task { await old.shutdown() } }
+    }
+
     private func stop() {
+        dropFrames()
         playingUpscaled = nil
         loadedHeaders = [:]
         indexTask?.cancel()
@@ -551,7 +735,8 @@ final class PlayerChannel {
             overlay.gravity = gravity
         }
         if let look = message["subtitles"] as? [String: Any] {
-            overlay.look = SubtitleLook(json: look)
+            let next = SubtitleLook(json: look)
+            if next != overlay.look { overlay.look = next }
         }
     }
 
@@ -575,7 +760,14 @@ final class PlayerChannel {
         let current = generation
         Task { [weak self] in
             guard let self else { return }
-            let image = await self.engine.scrubThumbnail(atSeconds: wanted.positionMs / 1000, maxWidth: 320)
+            // The engine's position, which a catch-up archive opened partway starts from.
+            let seconds = max(wanted.positionMs / 1000 - self.archiveOffset, 0)
+            var image = await self.engine.scrubThumbnail(atSeconds: seconds, maxWidth: 320)
+            // Not held yet: from the source itself, over a reader of its own.
+            if image == nil, current == self.generation, self.framesAllowed {
+                if self.frames == nil { self.frames = self.engine.makeFrameExtractor() }
+                image = await self.frames?.thumbnail(at: seconds, maxWidth: 320)
+            }
             self.thumbnailBusy = false
             if current == self.generation, let image,
                let jpeg = UIImage(cgImage: image).jpegData(compressionQuality: 0.7) {
@@ -594,6 +786,8 @@ final class PlayerChannel {
             "State: \(engine.state)",
             "Route: \(engine.videoRoute.rawValue)",
             "Audio: \(engine.audioDelivery.rawValue) \(engine.activeAudioDecoder ?? "")",
+            // Whether Dialogue boost, Night mode, the channel cap and binaural reach the sound.
+            "Audio shaping: \(shaping.summary) (\(engine.audioShapingState))",
             "Video: \(engine.sourceVideoCodecName ?? "?") \(engine.sourceVideoWidth)x\(engine.sourceVideoHeight) \(engine.videoFormat)",
             "Decoder: \(engine.activeVideoDecoder ?? "?")",
         ].joined(separator: "\n")

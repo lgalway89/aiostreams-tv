@@ -41,6 +41,7 @@ struct HomeView: View {
     @State private var resume: [Item] = []
     @State private var nextUp: [Item] = []
     @State private var seriesLeft: [String: Int] = [:]
+    private var nextUpIds: Set<String> { Set(nextUp.map(\.id)) }
     /// Episodes of shows you follow airing soon (Jellyfin's Shows/Upcoming), as the web app's row.
     @State private var upcoming: [Item] = []
     @Environment(\.openRoute) private var openRoute
@@ -90,16 +91,16 @@ struct HomeView: View {
                     Color.clear.frame(height: Theme.px(16))
                 }
                 // With "Merge continue watching and next up" on, one row holds both, as the web app's.
-                let merging = prefs.flag("mergeNextUp", false)
+                let merging = prefs.flag("mergeNextUp", true)
                 let continuing = merging ? mergeRows(resume, nextUp) : resume
                 if !continuing.isEmpty {
                     // Activity is in the rail, so the row needs no button of its own.
-                    WideRow(title: L("Continue watching"), items: continuing, left: seriesLeft, play: play) { EmptyView() }
+                    WideRow(title: L("Continue watching"), items: continuing, left: seriesLeft, nextUp: nextUpIds, play: play) { EmptyView() }
                 }
                 if !merging && !nextUp.isEmpty {
-                    WideRow(title: L("Next up"), items: nextUp, left: seriesLeft, play: play) { EmptyView() }
+                    WideRow(id: "next-up", title: L("Next up"), items: nextUp, left: seriesLeft, nextUp: nextUpIds, play: play) { EmptyView() }
                 }
-                if !channels.isEmpty {
+                if !channels.isEmpty && prefs.liveTv == "home" {
                     LiveRow(channels: channels, airing: airing, play: playChannel) {
                         Button { openPlace(.live) } label: {
                             Label(L("All channels"), systemImage: "play.tv")
@@ -109,7 +110,7 @@ struct HomeView: View {
                 }
                 if !upcoming.isEmpty {
                     // Nothing to play yet, so a card opens its show.
-                    WideRow(title: L("Upcoming"), items: upcoming, upcoming: true, play: openShow) { EmptyView() }
+                    WideRow(id: "upcoming", title: L("Upcoming"), items: upcoming, upcoming: true, play: openShow) { EmptyView() }
                 }
                 ForEach(libraries) { row in
                     ItemRow(row: row)
@@ -184,22 +185,35 @@ struct HomeView: View {
         loading = true
         error = nil
         defer { loading = false }
+        // Each row on its own, as it arrives: one the server is slow with (Upcoming asks the addons
+        // for what's to come) used to hold back every row below it, the libraries included.
+        // Assigning only on change keeps SwiftUI's views (and the focused card) in place on a refresh.
+        Task { @MainActor in await withTaskGroup(of: Void.self) { group in
+            group.addTask { @MainActor in
+                let found = (try? await client.get("/UserItems/Resume", ["userId": userId, "Limit": "24", "MediaTypes": "Video"]) as ItemsResult)?.items ?? []
+                if found != resume { resume = found }
+                saveTopShelf(client: client)
+                await loadSeriesLeft(client: client, userId: userId)
+            }
+            group.addTask { @MainActor in
+                let found = (try? await client.get("/Shows/NextUp", ["userId": userId, "Limit": "24", "EnableResumable": "false"]) as ItemsResult)?.items ?? []
+                if found != nextUp { nextUp = found }
+                saveTopShelf(client: client)
+                await loadSeriesLeft(client: client, userId: userId)
+            }
+            group.addTask { @MainActor in
+                let found = (try? await client.get("/Shows/Upcoming", ["userId": userId, "Limit": "24"]) as ItemsResult)?.items ?? []
+                if found != upcoming { upcoming = found }
+            }
+        } }
         do {
-            async let resumeResult: ItemsResult = client.get("/UserItems/Resume", ["userId": userId, "Limit": "24", "MediaTypes": "Video"])
-            async let nextResult: ItemsResult = client.get("/Shows/NextUp", ["userId": userId, "Limit": "24", "EnableResumable": "false"])
-            async let upcomingResult: ItemsResult = client.get("/Shows/Upcoming", ["userId": userId, "Limit": "24"])
-            async let viewsResult: ItemsResult = client.get("/UserViews", ["userId": userId])
-            // Assigning only on change keeps SwiftUI's views (and the focused card) in place on a refresh.
-            let newResume = (try? await resumeResult.items) ?? []
-            if newResume != resume { resume = newResume }
-            let newNextUp = (try? await nextResult.items) ?? []
-            if newNextUp != nextUp { nextUp = newNextUp }
-            Task { await loadSeriesLeft(client: client, userId: userId) }
-            saveTopShelf(client: client)
-            let newUpcoming = (try? await upcomingResult.items) ?? []
-            if newUpcoming != upcoming { upcoming = newUpcoming }
-            let allViews = try await viewsResult.items ?? []
+            let viewsResult: ItemsResult = try await client.get("/UserViews", ["userId": userId])
+            let allViews = viewsResult.items ?? []
             let views = allViews.filter(isBrowsable)
+            // A catalog that needs a genre stays off Home, as the web app's does: AIOMetadata's
+            // "Show on home" turned off makes a catalog need one.
+            let hidesGenreRequired = (session.features["genreRequired"] ?? 0) > 0
+            let onHome = Set(views.filter { !hidesGenreRequired || $0.aiostreams?.genreRequired != true }.map(\.id))
             if allViews.contains(where: { $0.collectionType == "livetv" }) {
                 Task { await loadChannels(client: client, userId: userId) }
             }
@@ -207,7 +221,9 @@ struct HomeView: View {
             // Each library's head, in the configuration's order, as each arrives.
             var heads: [Int: (Item, [Item])] = [:]
             await withTaskGroup(of: (Int, Item, [Item]).self) { group in
-                for (index, view) in views.enumerated() {
+                // One kept off Home is fetched only when Featured draws from it.
+                for (index, view) in views.enumerated()
+                where onHome.contains(view.id) || prefs.featured?.contains("view:\(view.id)") == true {
                     group.addTask {
                         let genre = await openingGenre(client, userId: userId, view: view)
                         let result: ItemsResult? = try? await client.get("/Items", [
@@ -228,14 +244,14 @@ struct HomeView: View {
                 let refreshing = !libraries.isEmpty
                 for await (index, view, items) in group {
                     heads[index] = (view, items)
-                    if !refreshing { libraries = homeRows(heads) }
+                    if !refreshing { libraries = homeRows(heads, onHome: onHome) }
                 }
             }
-            let rows = homeRows(heads)
+            let rows = homeRows(heads, onHome: onHome)
             if !sameRows(rows, libraries) { libraries = rows }
             // Ambient mode's titles: the films and shows on Home with art.
             Ambient.shared.pool = heads.values.flatMap(\.1).filter { !$0.isEpisode && client.backdrop($0, height: 1080) != nil }
-            let picks = heroPicks(views: views, heads: heads, client: client)
+            let picks = heroPicks(views: views, heads: heads, onHome: onHome, client: client)
             if hero.isEmpty || picks.map(\.id) != hero.map(\.id) { hero = picks }
         } catch let failure as JellyfinError where failure.status == 401 {
             session.expired()
@@ -256,7 +272,7 @@ struct HomeView: View {
                                            progress: progress.flatMap { $0 > 0 ? $0 : nil })
             }
         }
-        let sections: [TopShelfStore.Section] = prefs.flag("mergeNextUp", false)
+        let sections: [TopShelfStore.Section] = prefs.flag("mergeNextUp", true)
             ? [.init(title: L("Continue watching"), entries: entries(mergeRows(resume, nextUp)))]
             : [.init(title: L("Continue watching"), entries: entries(resume)), .init(title: L("Next up"), entries: entries(nextUp))]
         TopShelfStore.save(.init(sections: sections))
@@ -266,9 +282,10 @@ struct HomeView: View {
     /// What the web app's Featured on home names (`resume`, `next-up`, `view:<id>`), taking turns;
     /// on Automatic, the Movies and Shows libraries' heads, or the first library's. Only titles with
     /// a backdrop.
-    private func homeRows(_ heads: [Int: (Item, [Item])]) -> [HomeRow] {
+    /// Each library's row, in order; those kept off Home are loaded only for Featured.
+    private func homeRows(_ heads: [Int: (Item, [Item])], onHome: Set<String>) -> [HomeRow] {
         heads.keys.sorted().compactMap { key in
-            guard let entry = heads[key], !entry.1.isEmpty else { return nil }
+            guard let entry = heads[key], !entry.1.isEmpty, onHome.contains(entry.0.id) else { return nil }
             return HomeRow(id: entry.0.id, title: entry.0.name ?? L("Library"), items: entry.1, library: entry.0)
         }
     }
@@ -281,7 +298,8 @@ struct HomeView: View {
         }
     }
 
-    private func heroPicks(views: [Item], heads: [Int: (Item, [Item])], client: JellyfinClient) -> [Item] {
+    private func heroPicks(views: [Item], heads: [Int: (Item, [Item])], onHome: Set<String>,
+                           client: JellyfinClient) -> [Item] {
         let lists = heads.keys.sorted().compactMap { heads[$0] }
         var sources: [[Item]]
         // A removed library is skipped, and a list left without any is automatic, as the web app has it.
@@ -291,14 +309,16 @@ struct HomeView: View {
         if let chosen, !(chosen.isEmpty && !(prefs.featured ?? []).isEmpty) {
             sources = chosen.map { source in
                 switch source {
-                case "resume": return prefs.flag("mergeNextUp", false) ? mergeRows(resume, nextUp) : resume
+                case "resume": return prefs.flag("mergeNextUp", true) ? mergeRows(resume, nextUp) : resume
                 case "next-up": return nextUp
                 default: return lists.first { "view:\($0.0.id)" == source }?.1 ?? []
                 }
             }
         } else {
-            sources = ["movies", "tvshows"].compactMap { kind in lists.first { $0.0.collectionType == kind }?.1 }
-            if sources.isEmpty, let first = lists.first?.1 { sources = [first] }
+            // Automatic picks from what's on Home; a catalog chosen in Featured is used wherever it is.
+            let shown = lists.filter { onHome.contains($0.0.id) }
+            sources = ["movies", "tvshows"].compactMap { kind in shown.first { $0.0.collectionType == kind }?.1 }
+            if sources.isEmpty, let first = shown.first?.1 { sources = [first] }
         }
         let candidates = sources.map { Array($0.prefix(heroPerLibrary)) }
         var picks: [Item] = []
@@ -352,6 +372,7 @@ struct HeroCarousel: View {
         }
         .frame(height: height + Theme.topBarInset)
         .frame(maxWidth: .infinity)
+        .css("hero", ["data-follow": cssFlag(followed != nil)])
         // Under the rail, or up under the top bar, as the web app's hero is: no band of the page's
         // colour between the bar and the art.
         .padding(.leading, -Theme.railInset)
@@ -392,7 +413,7 @@ struct HeroCarousel: View {
     }
 
     /// Over the background from artwork, the art fades out rather than under the page's colour.
-    private var overArtwork: Bool { prefs.flag("artBackground", false) }
+    private var overArtwork: Bool { prefs.artPages.contains("browse") }
 
     /// A narrow, invisible stop beside the buttons that turns the hero when focus reaches it.
     private func slip(_ action: HeroAction, enabled: Bool) -> some View {
@@ -407,6 +428,7 @@ struct HeroCarousel: View {
         GeometryReader { geometry in
             let width = min(geometry.size.width, height * 2.6)
             RemoteImage(url: session.client?.backdrop(item, height: 1080))
+                .css("hero-backdrop")
                 .frame(width: width, height: height)
                 .mask(
                     LinearGradient(
@@ -452,6 +474,7 @@ struct HeroCarousel: View {
                 startPoint: .start,
                 endPoint: .end
             )
+            .css("hero-shade", ["data-name": "side"])
             LinearGradient(
                 stops: [
                     .init(color: Theme.background, location: 0),
@@ -462,6 +485,7 @@ struct HeroCarousel: View {
                 endPoint: .top
             )
             .frame(height: height * 2 / 3)
+            .css("hero-shade", ["data-name": "bottom"])
             }
         }
         .allowsHitTesting(false)
@@ -470,9 +494,12 @@ struct HeroCarousel: View {
     private var details: some View {
         VStack(alignment: .leading, spacing: Theme.px(16)) {
             TitleLogo(item: item, maxHeight: Theme.px(112), maxWidth: Theme.px(384), titleSize: 48)
+                .css("hero-logo")
             HeroMeta(item: item)
+                .css("hero-meta")
             if let overview = item.overview, !overview.isEmpty {
                 Text(overview)
+                    .css("hero-overview")
                     .font(Theme.font(Theme.base))
                     .foregroundStyle(Theme.gray300)
                     .lineLimit(3)
@@ -487,19 +514,23 @@ struct HeroCarousel: View {
                     }
                     .buttonStyle(PrimaryPillStyle())
                     .focused($focus, equals: .play)
+                    .css("hero-action", ["data-name": "play"], focused: focus == .play)
                 }
                 NavigationLink(value: Route.item(item)) {
                     Label(L("More info"), systemImage: "info.circle")
                 }
                 .buttonStyle(item.playable ? AnyButtonStyle(SecondaryPillStyle()) : AnyButtonStyle(PrimaryPillStyle()))
                 .focused($focus, equals: .info)
+                .css("hero-action", ["data-name": "info"], focused: focus == .info)
                 slip(.next, enabled: items.count > 1 && followed == nil)
             }
+            .css("hero-actions")
             // The left slip and its gap sit out past the edge, keeping the buttons under the title.
             .padding(.leading, -Theme.px(16))
             .focusSection()
         }
         .frame(maxWidth: Theme.px(768), alignment: .leading)
+        .css("hero-content")
         .padding(.leading, Theme.railInset + pageInset)
         .padding(.bottom, Theme.px(56))
     }
@@ -510,8 +541,10 @@ struct HeroCarousel: View {
                 Capsule()
                     .fill(at == index ? Color.white : Color.white.opacity(0.35))
                     .frame(width: at == index ? Theme.px(24) : Theme.px(6), height: Theme.px(6))
+                    .css("hero-dot", ["data-current": cssFlag(at == index)], index: at + 1, count: items.count)
             }
         }
+        .css("hero-dots")
         .padding(.trailing, Theme.px(16))
         .padding(.bottom, Theme.px(56))
         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -570,18 +603,18 @@ struct HeroMeta: View {
     var body: some View {
         var parts: [AnyView] = []
         if item.isEpisode {
-            parts.append(AnyView(Text(item.displayTitle)))
+            parts.append(AnyView(Text(item.displayTitle).cssNamed("episode")))
         } else if let year = item.productionYear {
-            parts.append(AnyView(Text(String(year))))
+            parts.append(AnyView(Text(String(year)).cssNamed("year")))
         }
         if let score = item.communityRating, score > 0 {
             parts.append(AnyView(HStack(spacing: Theme.px(4)) {
                 Image(systemName: "star.fill").foregroundStyle(Theme.star).font(.system(size: Theme.px(12)))
                 Text(String(format: "%.1f", score))
-            }))
+            }.cssNamed("score")))
         }
         if let genres = item.genres, !genres.isEmpty {
-            parts.append(AnyView(Text(genres.prefix(3).joined(separator: ", "))))
+            parts.append(AnyView(Text(genres.prefix(3).joined(separator: ", ")).cssNamed("genres")))
         }
         return HStack(spacing: Theme.px(18)) {
             MetaLine(parts: parts)
@@ -596,28 +629,34 @@ struct HeroMeta: View {
 
 /// What's under way, as stills that play from the row: the web app's EpisodeRow.
 struct WideRow<Action: View>: View {
+    /// The row's name, `data-row`: `resume`, `next-up` or `upcoming`.
+    var id = "resume"
     let title: String
     let items: [Item]
     /// Cards with the day each airs, and how long until then.
     var upcoming = false
     /// Episodes each show has left, by series id.
     var left: [String: Int] = [:]
+    /// Next up's episodes, whose menus offer to drop their show.
+    var nextUp: Set<String> = []
     let play: (Item) -> Void
     @ViewBuilder let action: () -> Action
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.px(12)) {
             HStack {
-                Text(title).font(Theme.font(Theme.xl, .semibold))
+                Text(title).css("media-row-title").font(Theme.font(Theme.xl, .semibold))
                 Spacer()
-                action()
+                action().css("media-row-action")
             }
             .pagePadding()
             .focusSection()
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: Theme.px(16)) {
-                    ForEach(items) { item in
-                        WideCard(item: item, upcoming: upcoming, left: item.seriesId.flatMap { left[$0] }) { play(item) }
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                        WideCard(item: item, upcoming: upcoming, left: item.seriesId.flatMap { left[$0] },
+                                 offerDrop: nextUp.contains(item.id)) { play(item) }
+                            .css("media-row-item", index: index + 1, count: items.count)
                     }
                 }
                 .pagePadding()
@@ -626,6 +665,7 @@ struct WideRow<Action: View>: View {
             .edgeToEdge()
         }
         .focusSection()
+        .css("media-row", ["data-row": id, "data-shape": "wide"])
     }
 }
 
@@ -640,6 +680,8 @@ struct WideCard: View {
     var upcoming = false
     /// The show's aired episodes left, shown in the corner.
     var left: Int? = nil
+    /// Its menu offers Drop show, as Next up's episodes' do.
+    var offerDrop = false
     let action: () -> Void
 
     private var airs: Date? { upcoming ? parseDate(item.premiereDate) : nil }
@@ -653,6 +695,7 @@ struct WideCard: View {
             Button(action: action) {
                 ZStack(alignment: .bottom) {
                     RemoteImage(url: session.client?.still(item, height: Int(Self.size.height * 2)))
+                        .css("artwork")
                         .frame(width: Self.size.width, height: Self.size.height)
                         .blur(radius: hidden ? Theme.px(12) : 0, opaque: true)
                         .animation(.easeOut(duration: 0.3), value: hidden)
@@ -663,6 +706,7 @@ struct WideCard: View {
                                     .padding(.horizontal, Theme.px(8))
                                     .padding(.vertical, Theme.px(3))
                                     .background(Capsule().fill(.black.opacity(0.75)))
+                                    .css("wide-card-badge")
                                     .padding(Theme.px(8))
                             }
                         }
@@ -680,39 +724,46 @@ struct WideCard: View {
                         GeometryReader { geometry in
                             ZStack(alignment: .leading) {
                                 Rectangle().fill(.white.opacity(0.25))
-                                Rectangle().fill(Theme.brand500).frame(width: geometry.size.width * progress / 100)
+                                Rectangle().fill(Theme.brand500).css("progress-bar-fill").frame(width: geometry.size.width * progress / 100)
                             }
                         }
                         .frame(height: Theme.px(4))
+                        .css("progress-bar")
                     }
                 }
                 .frame(width: Self.size.width, height: Self.size.height)
-                .clipShape(RoundedRectangle(cornerRadius: Theme.px(8), style: .continuous))
+                .css("wide-card-image", clip: Theme.px(8))
             }
             .buttonStyle(CardStyle())
             .focused($focused)
             .onChange(of: focused) { _, on in if on { cardFocused(item) } }
-            .itemMenu(item)
+            .itemMenu(item, offerDrop: offerDrop)
             VStack(alignment: .leading, spacing: Theme.px(2)) {
                 HStack(alignment: .firstTextBaseline) {
                     Text(item.isEpisode ? (item.seriesName ?? "") : (item.name ?? ""))
+                        .css("wide-card-title")
                         .font(Theme.font(15, .semibold))
                         .lineLimit(1)
                     Spacer(minLength: Theme.px(8))
                     if let until = airs.map(untilLabel) ?? item.timeLeft {
-                        Text(until).font(Theme.font(Theme.xs)).foregroundStyle(Theme.gray400)
+                        Text(until).css("wide-card-meta").font(Theme.font(Theme.xs)).foregroundStyle(Theme.gray400)
                     }
                 }
                 Text(item.isEpisode ? item.displayTitle : item.productionYear.map(String.init) ?? "")
+                    .css("wide-card-subtitle")
                     .font(Theme.font(13))
                     .foregroundStyle(Theme.gray400)
                     .lineLimit(1)
                     .blur(radius: hidden ? Theme.px(5) : 0)
                     .animation(.easeOut(duration: 0.3), value: hidden)
             }
+            .css("wide-card-text")
             .padding(.horizontal, Theme.px(2))
             .frame(width: Self.size.width, alignment: .leading)
         }
+        .css("wide-card", ["data-watched": cssFlag(item.userData?.played == true),
+                           "data-in-progress": cssFlag((item.userData?.playedPercentage ?? 0) > 0)],
+             focused: focused)
     }
 }
 

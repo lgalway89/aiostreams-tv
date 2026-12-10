@@ -21,6 +21,10 @@ struct DetailView: View {
     @State private var similar: [Item] = []
     @State private var choice: VersionChoice?
     @FocusState private var playFocused: Bool
+    /// Play was held, which starts the other way, so its letting go isn't a press.
+    @State private var heldPlay = false
+    /// Scrolled down past the header, to the cast and what follows: the backdrop blurs behind them.
+    @State private var scrolledDown = false
 
     private var shown: Item { full ?? item }
 
@@ -29,7 +33,11 @@ struct DetailView: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            ItemBackdrop(item: shown, overArtwork: prefs.flag("artBackground", false))
+            // Clear behind the title's own details; blurred and dimmed behind the rows below, so they
+            // read clearly over it.
+            ItemBackdrop(item: shown, overArtwork: prefs.artPages.contains("item"), softened: scrolledDown)
+                .animation(.easeOut(duration: 0.35), value: scrolledDown)
+                .css("item-backdrop")
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.px(48)) {
                     header
@@ -42,9 +50,17 @@ struct DetailView: View {
                 // 26% down a 720-line screen.
                 .padding(.top, Theme.px(187))
                 .padding(.bottom, Theme.px(64))
+                .css("item-body")
+            }
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                geometry.contentOffset.y > Theme.px(120)
+            } action: { _, down in
+                scrolledDown = down
             }
             .edgeToEdge()
         }
+        .css("item-page", ["data-type": shown.type, "data-watched": cssFlag(shown.userData?.played == true),
+                           "data-favourite": cssFlag(shown.userData?.isFavorite == true)])
         .task { await load() }
         // Find versions when a title opens: what Play would play, looked for straight away.
         .task(id: target?.id) {
@@ -73,15 +89,16 @@ struct DetailView: View {
         HStack(alignment: .bottom, spacing: Theme.px(32)) {
             RemoteImage(url: session.client?.poster(shown, height: 672))
                 .frame(width: Theme.px(224), height: Theme.px(336))
-                .clipShape(RoundedRectangle(cornerRadius: Theme.px(12), style: .continuous))
+                .css("item-poster", clip: Theme.px(12))
                 .overlay(RoundedRectangle(cornerRadius: Theme.px(12), style: .continuous).stroke(.white.opacity(0.1), lineWidth: Theme.px(1)))
                 .shadow(color: .black.opacity(0.6), radius: Theme.px(24), y: Theme.px(12))
             VStack(alignment: .leading, spacing: Theme.px(16)) {
                 TitleLogo(item: shown, maxHeight: Theme.px(128), maxWidth: Theme.px(416), titleSize: 48)
+                    .css("item-logo")
                 if let tagline = shown.taglines?.first, !tagline.isEmpty {
-                    Text(tagline).font(Theme.font(Theme.base)).italic().foregroundStyle(Theme.gray300)
+                    Text(tagline).css("item-tagline").font(Theme.font(Theme.base)).italic().foregroundStyle(Theme.gray300)
                 }
-                facts
+                facts.css("item-meta")
                 if let genres = shown.genres, !genres.isEmpty {
                     HStack(spacing: Theme.px(6)) {
                         ForEach(genres.prefix(6), id: \.self) { genre in
@@ -91,27 +108,37 @@ struct DetailView: View {
                                 .padding(.vertical, Theme.px(3))
                                 .background(Capsule().fill(.white.opacity(0.1)))
                                 .overlay(Capsule().stroke(.white.opacity(0.15), lineWidth: Theme.px(1)))
+                                .css("item-genre")
                         }
                     }
+                    .css("item-genres")
                 }
                 if let overview = shown.overview, !overview.isEmpty {
                     Text(overview)
+                        .css("overview-text")
                         .font(Theme.font(Theme.base))
                         .lineSpacing(Theme.px(5))
                         .foregroundStyle(Theme.gray300)
                         .lineLimit(4)
+                        .css("overview")
                 }
                 actions
             }
             .frame(maxWidth: Theme.px(768), alignment: .leading)
         }
+        .css("item-header")
+        // The whole header across the page is one place focus moves up into from the rows below,
+        // from under the poster or the far side of the cast too, landing on its buttons; on its own
+        // the buttons' row only caught a move from straight beneath it.
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .focusSection()
         .pagePadding()
     }
 
     /// `2024 • PG-13 • 2h 47m • ★ 8.4`, the rating boxed.
     private var facts: some View {
         var parts: [AnyView] = []
-        if let year = shown.productionYear { parts.append(AnyView(Text(String(year)))) }
+        if let year = shown.productionYear { parts.append(AnyView(Text(String(year)).cssNamed("year"))) }
         if let rating = shown.officialRating, !rating.isEmpty {
             parts.append(AnyView(
                 Text(rating)
@@ -119,17 +146,18 @@ struct DetailView: View {
                     .padding(.horizontal, Theme.px(6))
                     .padding(.vertical, Theme.px(1))
                     .overlay(RoundedRectangle(cornerRadius: Theme.px(4)).stroke(.white.opacity(0.3), lineWidth: Theme.px(1)))
+                    .cssNamed("age-rating")
             ))
         }
-        if !shown.isSeries, let runtime = shown.runtimeText { parts.append(AnyView(Text(runtime))) }
+        if !shown.isSeries, let runtime = shown.runtimeText { parts.append(AnyView(Text(runtime).cssNamed("runtime"))) }
         if shown.isSeries, let status = shown.status, status == "Continuing" || status == "Ended" {
-            parts.append(AnyView(Text(status == "Ended" ? L("Ended") : L("Continuing"))))
+            parts.append(AnyView(Text(status == "Ended" ? L("Ended") : L("Continuing")).cssNamed("status")))
         }
         if let score = shown.communityRating, score > 0 {
             parts.append(AnyView(HStack(spacing: Theme.px(4)) {
                 Image(systemName: "star.fill").foregroundStyle(Theme.star).font(.system(size: Theme.px(12)))
                 Text(String(format: "%.1f", score))
-            }))
+            }.cssNamed("score")))
         }
         return HStack(spacing: Theme.px(18)) {
             MetaLine(parts: parts)
@@ -153,12 +181,33 @@ struct DetailView: View {
         HStack(spacing: Theme.px(8)) {
             if let target {
                 Button {
+                    if heldPlay { heldPlay = false; return }
                     choice = VersionChoice(item: target, startMs: target.resumeMs)
                 } label: {
                     Label(playLabel, systemImage: "play.fill")
                 }
                 .buttonStyle(PrimaryPillStyle())
                 .focused($playFocused)
+                .css("item-action", ["data-name": "play"], focused: playFocused)
+                // Holding Play starts the other way, as in the web app: the versions listed where Play
+                // would start one, or one started where Play would list them.
+                .background(
+                    PressHold(
+                        presses: [.select],
+                        begin: { _ in
+                            guard playFocused, choice == nil else { return false }
+                            heldPlay = true
+                            let straight = prefs.autoPlayFirst || (target.resumeMs != nil && LastVersions.get(target.id) != nil)
+                            choice = VersionChoice(item: target, startMs: target.resumeMs, mode: straight ? .list : .straight)
+                            return true
+                        },
+                        end: {
+                            // The release's press, if one comes, is the hold's; any later one is a press.
+                            Task { try? await Task.sleep(for: .milliseconds(300)); heldPlay = false }
+                        }
+                    )
+                    .frame(width: 0, height: 0)
+                )
                 if target.resumeMs != nil {
                     Button {
                         choice = VersionChoice(item: target, startMs: 0)
@@ -166,6 +215,7 @@ struct DetailView: View {
                         Image(systemName: "arrow.counterclockwise")
                     }
                     .buttonStyle(CircleIconStyle())
+                    .css("item-action", ["data-name": "restart"])
                 }
             }
             if shown.remoteTrailers?.contains(where: { $0.url != nil }) == true {
@@ -176,6 +226,7 @@ struct DetailView: View {
                 }
                 .buttonStyle(CircleIconStyle())
                 .disabled(findingTrailer)
+                .css("item-action", ["data-name": "trailer"])
             }
             Button {
                 Task { await setPlayed(!(shown.userData?.played ?? false)) }
@@ -183,13 +234,16 @@ struct DetailView: View {
                 Image(systemName: "checkmark")
             }
             .buttonStyle(CircleIconStyle(active: shown.userData?.played == true))
+            .css("item-action", ["data-name": "watched"])
             Button {
                 Task { await setFavourite(!(shown.userData?.isFavorite ?? false)) }
             } label: {
                 Image(systemName: shown.userData?.isFavorite == true ? "heart.fill" : "heart")
             }
             .buttonStyle(CircleIconStyle(active: shown.userData?.isFavorite == true))
+            .css("item-action", ["data-name": "favourite"])
         }
+        .css("item-actions")
         .focusSection()
     }
 
@@ -206,6 +260,7 @@ struct DetailView: View {
                                 Task { await loadEpisodes() }
                             }
                             .buttonStyle(SeasonPillStyle(selected: candidate.id == season?.id))
+                            .css("season-pill", ["data-selected": cssFlag(candidate.id == season?.id)])
                         }
                     }
                     .pagePadding()
@@ -213,15 +268,17 @@ struct DetailView: View {
                 }
                 .edgeToEdge()
                 .focusSection()
+                .css("season-pills")
             } else if let only = seasons.first {
-                Text(only.name ?? L("Episodes")).font(Theme.font(Theme.xl, .semibold))
+                Text(only.name ?? L("Episodes")).css("section-title").font(Theme.font(Theme.xl, .semibold))
             }
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: Theme.px(16)) {
-                    ForEach(episodes) { episode in
+                    ForEach(Array(episodes.enumerated()), id: \.element.id) { index, episode in
                         EpisodeCard(episode: episode) {
                             choice = VersionChoice(item: episode, startMs: episode.resumeMs)
                         }
+                        .css("media-row-item", index: index + 1, count: episodes.count)
                     }
                 }
                 .pagePadding()
@@ -238,7 +295,7 @@ struct DetailView: View {
         let cast = Array((shown.people ?? []).filter { $0.type == "Actor" || $0.type == nil }.prefix(30))
         if !cast.isEmpty {
             VStack(alignment: .leading, spacing: Theme.px(16)) {
-                Text(L("Cast")).font(Theme.font(Theme.xl, .semibold))
+                Text(L("Cast")).css("media-row-title").font(Theme.font(Theme.xl, .semibold))
                 ScrollView(.horizontal) {
                     LazyHStack(alignment: .top, spacing: Theme.px(16)) {
                         ForEach(cast) { person in
@@ -251,6 +308,7 @@ struct DetailView: View {
                 .edgeToEdge()
             }
             .focusSection()
+            .css("media-row", ["data-row": "cast", "data-shape": "person"])
         }
     }
 
@@ -361,6 +419,9 @@ struct ItemBackdrop: View {
     /// Over the background from artwork: the art fades out into it, rather than into the page's
     /// colour, which would cover the blurred art beneath (as the web app's `data-art-wash` does).
     var overArtwork = false
+    /// Blurred and dimmed, as behind the rows below the details. The picture alone is, before its
+    /// fades, so its edges fade as ever rather than showing the blur's halo or a dimmed box.
+    var softened = false
 
     private static var height: CGFloat { Theme.px(612) + Theme.topBarInset }
 
@@ -370,6 +431,11 @@ struct ItemBackdrop: View {
             ZStack(alignment: .bottom) {
                 RemoteImage(url: session.client?.backdrop(item, height: 1080))
                     .frame(width: width, height: Self.height)
+                    // As the background from artwork behind the sidebar is (WashBackground): the same
+                    // blur and the same darkening, so the two read as one.
+                    .blur(radius: softened ? Theme.px(40) : 0, opaque: true)
+                    .overlay(Color.black.opacity(softened ? 0.4 : 0))
+                    .clipped()
                     .mask(
                         LinearGradient(
                             stops: [.init(color: .clear, location: 0), .init(color: .black, location: Theme.px(192) / width)],
@@ -474,6 +540,7 @@ struct EpisodeCard: View {
             Button(action: action) {
                 ZStack(alignment: .bottom) {
                     RemoteImage(url: session.client?.poster(episode, height: Int(WideCard.size.height * 2)))
+                        .css("artwork")
                         .frame(width: WideCard.size.width, height: WideCard.size.height)
                         .blur(radius: hidden ? Theme.px(12) : 0, opaque: true)
                         .animation(.easeOut(duration: 0.3), value: hidden)
@@ -492,17 +559,19 @@ struct EpisodeCard: View {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.system(size: Theme.px(18)))
                             .foregroundStyle(.white, Theme.brand500)
+                            .css("watched-badge")
                             .padding(Theme.px(8))
                     }
                 }
                 .frame(width: WideCard.size.width, height: WideCard.size.height)
-                .clipShape(RoundedRectangle(cornerRadius: Theme.px(12), style: .continuous))
+                .css("episode-image", clip: Theme.px(12))
             }
             .buttonStyle(CardStyle(radius: Theme.px(12)))
             .focused($focused)
             .itemMenu(episode, onPage: true)
             VStack(alignment: .leading, spacing: Theme.px(3)) {
                 Text([episode.indexNumber.map { "\($0)." }, episode.name].compactMap { $0 }.joined(separator: " "))
+                    .css("episode-title")
                     .font(Theme.font(15, .semibold))
                     .lineLimit(1)
                     .blur(radius: hidden ? Theme.px(5) : 0)
@@ -517,10 +586,12 @@ struct EpisodeCard: View {
                     }
                     if let left = episode.timeLeft { Text(left) }
                 }
+                .css("episode-meta")
                 .font(Theme.font(Theme.xs))
                 .foregroundStyle(Theme.gray400)
                 if let overview = episode.overview, !overview.isEmpty {
                     Text(overview)
+                        .css("episode-synopsis")
                         .font(Theme.font(13))
                         .foregroundStyle(Theme.gray400)
                         .lineLimit(3)
@@ -531,6 +602,8 @@ struct EpisodeCard: View {
             .padding(.horizontal, Theme.px(2))
             .frame(width: WideCard.size.width, alignment: .leading)
         }
+        .css("episode-card", ["data-watched": cssFlag(episode.userData?.played == true),
+                              "data-in-progress": cssFlag((episode.userData?.playedPercentage ?? 0) > 0)], focused: focused)
     }
 }
 
@@ -553,16 +626,18 @@ struct PersonCard: View {
                     }
                 }
                 .frame(width: Theme.px(96), height: Theme.px(96))
-                .clipShape(Circle())
+                .css("person-card-image", clip: Theme.px(48))
                 .overlay(Circle().stroke(.white.opacity(0.1), lineWidth: Theme.px(1)))
             }
             .buttonStyle(CircleCardStyle())
             Text(person.name ?? "")
+                .css("person-card-name")
                 .font(Theme.font(Theme.xs, .medium))
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
             if let role = person.role, !role.isEmpty {
                 Text(role)
+                    .css("person-card-role")
                     .font(Theme.font(Theme.xs))
                     .foregroundStyle(Theme.gray400)
                     .lineLimit(2)
@@ -570,6 +645,7 @@ struct PersonCard: View {
             }
         }
         .frame(width: Theme.px(112))
+        .css("person-card")
     }
 
     private var initials: String {

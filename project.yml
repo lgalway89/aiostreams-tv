@@ -13,7 +13,7 @@ settings:
     MARKETING_VERSION: "0.2.7"
     CURRENT_PROJECT_VERSION: "1"
 packages:
-  # AetherEngine 7.69.0 with TrueHD Atmos and DTS:X heights and Dolby Vision FEL turned on.
+  # AetherEngine 7.81.0 with TrueHD Atmos and DTS:X heights and Dolby Vision FEL turned on.
   AetherEngineFeatures:
     path: Packages/AetherEngineFeatures
 targets:
@@ -32,6 +32,9 @@ targets:
     dependencies:
       - package: AetherEngineFeatures
         product: AetherEngineFeatures
+      # AIOStreams' torrent and usenet engine, a static library from scripts/build-engine.sh.
+      - framework: build/AIOStreamsEngine.xcframework
+        embed: false
     info:
       path: AIOStreams/Info.plist
       properties:
@@ -103,11 +106,17 @@ targets:
       - path: AIOStreams/Sources/Support.swift
       - path: AIOStreams/Sources/SubtitleOverlayView.swift
       - path: AIOStreams/Sources/SubtitleIndex.swift
+      - path: AIOStreams/Sources/AssRenderer.swift
+      - path: AIOStreams/Sources/CatchUpArchive.swift
       - path: AIOStreams/Sources/YouTube.swift
+      - path: AIOStreams/Sources/EngineHost.swift
       - path: TV/Shared
     dependencies:
       - package: AetherEngineFeatures
         product: AetherEngineFeatures
+      # AIOStreams' usenet engine, the iOS app's static library (scripts/build-engine.sh).
+      - framework: build/AIOStreamsEngine.xcframework
+        embed: false
       # Continue watching and Next up on the Apple TV's home screen.
       - target: AIOStreamsTVTopShelf
         embed: true
@@ -158,7 +167,9 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: "App Icon & Top Shelf Image"
         CODE_SIGN_STYLE: Automatic
   AIOStreamsTVTopShelf:
-    type: tv-app-extension
+    # A modern extension (NSExtensionMain): tvOS 26 and later start Top Shelf providers as these, and
+    # one built as a legacy TV extension exits before its code runs, leaving only the static image.
+    type: app-extension
     platform: tvOS
     sources:
       - path: TV/TopShelf

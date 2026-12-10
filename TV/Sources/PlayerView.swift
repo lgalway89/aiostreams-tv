@@ -116,7 +116,10 @@ final class PlayerModel: ObservableObject {
     private let baseTracks: TrackRules
     private let remember: (audio: Bool, subtitles: Bool)
     private let audioShaping: AudioShaping
+    /// TrueHD and DTS as lossless PCM rather than Dolby Digital Plus 5.1.
+    private let lossless: Bool
     private let defaultAudioDelay: Double
+    private let defaultSubtitleDelay: Double
     /// Live TV's display matching: whether a channel switches the TV's frame rate, and its range.
     private let liveDisplay: (rate: Bool, range: Bool)
     /// Display criteria this player wrote itself, which it clears as it stops.
@@ -125,16 +128,25 @@ final class PlayerModel: ObservableObject {
     private var audioStreamIndex: Int32?
     private let speakers: SpatialSpeakerLayout?
     private let animeUpscaling: Bool
+    /// HDR10 tone mapping's target in nits, 0 for off.
+    private let toneMapNits: Int
     private let rules: PlayerRules
     /// The server's segments, before the file's chapters are weighed against them.
     private var serverSegments: [MediaSegment] = []
     private let userId: String?
+    /// The audio's language the subtitles were picked against, for those that arrive later.
+    private var heardLanguage: String?
+    /// Addon subtitles asked for once the title plays, by the server's stream index, with their tracks.
+    private var laterStreams: [MediaStream] = []
+    private var laterTrackIDs: [Int: Int] = [:]
+    /// A subtitle chosen in the player or by a remote, which a later pick leaves alone.
+    private var subtitleChosen = false
 
     init(request: PlayRequest, client: JellyfinClient, tracks: TrackRules = TrackRules(), baseTracks: TrackRules = TrackRules(),
-         remember: (audio: Bool, subtitles: Bool) = (true, true), audioShaping: AudioShaping = AudioShaping(),
-         audioDelay: Double = 0,
+         remember: (audio: Bool, subtitles: Bool) = (true, true), audioShaping: AudioShaping = AudioShaping(), lossless: Bool = false,
+         audioDelay: Double = 0, subtitleDelay: Double = 0,
          liveDisplay: (rate: Bool, range: Bool) = (true, true),
-         look: SubtitleLook = SubtitleLook(), speakers: SpatialSpeakerLayout? = .l714, animeUpscaling: Bool = false,
+         look: SubtitleLook = SubtitleLook(), speakers: SpatialSpeakerLayout? = .l714, animeUpscaling: Bool = false, toneMapNits: Int = 0,
          userId: String? = nil, rules: PlayerRules = PlayerRules(), autoSyncSubtitles: Bool = true) {
         self.request = request
         self.autoSyncSubtitles = autoSyncSubtitles
@@ -144,10 +156,13 @@ final class PlayerModel: ObservableObject {
         self.baseTracks = baseTracks
         self.remember = remember
         self.audioShaping = audioShaping
+        self.lossless = lossless
         defaultAudioDelay = audioDelay
+        defaultSubtitleDelay = subtitleDelay
         self.liveDisplay = liveDisplay
         self.speakers = speakers
         self.animeUpscaling = animeUpscaling
+        self.toneMapNits = toneMapNits
         self.rules = rules
         self.userId = userId
         engine = SharedEngine.engine
@@ -158,18 +173,29 @@ final class PlayerModel: ObservableObject {
     }
 
     private func observe() {
+        watchStalls()
         engine.$state
             .sink { [weak self] state in
                 guard let self else { return }
                 switch state {
                 case .playing:
                     self.started = true
+                    FailedVersions.started(self.request.item.id)
                     self.setPaused(false)
                 case .paused: self.setPaused(true)
                 case .ended: self.finished = true
                 case .error(let message):
                     AppLog.warn("player", "error: \(message)")
-                    self.failure = message
+                    // An origin that answers byte ranges with other bytes, as IPTV catch-up archives
+                    // do: once more, read straight through from its start (AE#958).
+                    if self.engine.errorInfo?.kind == .sourceFabricatesRanges, !self.sequential, !self.stopped {
+                        AppLog.warn("player", "origin fabricates ranges; loading again as sequential")
+                        self.sequential = true
+                        self.loadTask = nil
+                        self.start()
+                        return
+                    }
+                    self.fail(message)
                 default: break
                 }
             }
@@ -179,10 +205,13 @@ final class PlayerModel: ObservableObject {
             .store(in: &bag)
         engine.clock.$currentTime
             .throttle(for: .milliseconds(250), scheduler: RunLoop.main, latest: true)
-            .sink { [weak self] in self?.position = $0 }
+            .sink { [weak self] in
+                guard let self else { return }
+                self.position = $0 + self.archiveOffset
+            }
             .store(in: &bag)
         engine.$duration.sink { [weak self] in
-            self?.duration = $0
+            self?.duration = self?.archive?.length ?? $0
             // The last chapter runs to the end, which a later duration moves.
             self?.combineSegments()
         }.store(in: &bag)
@@ -195,6 +224,11 @@ final class PlayerModel: ObservableObject {
             .sink { [weak self] in self?.buffered = $0 }
             .store(in: &bag)
         engine.$audioTracks.sink { [weak self] in self?.audioTracks = $0 }.store(in: &bag)
+        // On tvOS the engine lets go of the video as the app leaves for the background, unless it's
+        // in Picture in Picture, and leaves bringing it back to the app.
+        NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in self?.restoreAfterBackground() }
+            .store(in: &bag)
         engine.$subtitleTracks.sink { [weak self] in self?.subtitleTracks = $0 }.store(in: &bag)
         engine.$activeAudioTrackIndex.sink { [weak self] in self?.activeAudio = $0 }.store(in: &bag)
         engine.$activeSubtitleTrackIndex.removeDuplicates().sink { [weak self] in
@@ -202,6 +236,7 @@ final class PlayerModel: ObservableObject {
             self?.autoSync($0)
         }.store(in: &bag)
         engine.$subtitleCues.sink { [weak self] in self?.overlay.setCues($0) }.store(in: &bag)
+        overlay.follow(engine, into: &bag)
         engine.clock.$sourceTime.sink { [weak self] in self?.overlay.setTime($0) }.store(in: &bag)
         Publishers.CombineLatest(engine.$sourceVideoWidth, engine.$sourceVideoHeight)
             .sink { [weak self] width, height in
@@ -212,14 +247,72 @@ final class PlayerModel: ObservableObject {
             .store(in: &bag)
     }
 
+    /// Read straight through, from byte 0 only: a catch-up programme, whose archive answers byte
+    /// ranges with other bytes, or a source the engine found doing so. No seeking within it.
+    private var sequential = false
+    /// A catch-up archive read straight through, and how far into the programme the session
+    /// playing it starts: positions are the programme's, the engine's from that start. A place past
+    /// what the session holds is reached by asking for the archive again from that minute, as the
+    /// iOS app does.
+    private var archive: CatchUpArchive?
+    private var archiveOffset: Double = 0
+    private var archiveStarted = false
+    /// Seek bar pictures past what the session holds and where the server has no trickplay, from
+    /// a reader of their own on the same source, as the official apps make theirs over a second
+    /// connection. Not for live or a source read straight through, which can't be read elsewhere.
+    private var frames: FrameExtractor?
+
+    /// A programme a channel keeps, played from its start.
+    private var isCatchUp: Bool {
+        request.item.type == "Program" || (request.item.channelId != nil && !request.item.isChannel)
+    }
+
+    /// The title's length, which a sequential read can't measure by itself.
+    private var declaredDuration: Double? {
+        if let ticks = request.item.runTimeTicks, ticks > 0 { return Double(ticks) / 10_000_000 }
+        if let start = request.item.starts, let end = request.item.ends, end > start { return end.timeIntervalSince(start) }
+        return nil
+    }
+
     func start() {
         guard loadTask == nil else { return }
-        guard let url = client.streamURL(itemId: request.item.id, source: request.source) else {
-            failure = L("This version has no address to play.")
+        if isCatchUp, !isLive { sequential = true }
+        // A reader made for a source loaded before reads that source, not this one.
+        if let frames { Task { await frames.shutdown() } }
+        frames = nil
+        // A usenet release or a torrent is read through the engine's loopback address, opened first.
+        if request.source.aiostreams?.usenet != nil || request.source.aiostreams?.torrent != nil, engineURL == nil {
+            openThroughEngine()
             return
+        }
+        guard var url = engineURL ?? client.streamURL(itemId: request.item.id, source: request.source) else {
+            fail(L("This version has no address to play."))
+            return
+        }
+        if sequential, !isLive {
+            if archive == nil, !archiveStarted {
+                archive = CatchUpArchive(url.absoluteString, length: declaredDuration)
+                AppLog.info("player", "catch-up address \(CatchUpArchive.describe(url.absoluteString)): \(archive == nil ? "not seekable" : "seekable by minute")")
+            }
+            // A resume position is reached as a seek is: the archive from that minute.
+            if let archive, !archiveStarted, let startMs = request.startMs, startMs > 0 {
+                archiveOffset = archive.offset(for: startMs / 1000)
+            }
+            archiveStarted = true
+            if let archive, archiveOffset > 0, let shifted = URL(string: archive.address(from: archiveOffset)) {
+                url = shifted
+            }
+        } else {
+            archive = nil
+            archiveOffset = 0
         }
         var options = LoadOptions()
         options.httpHeaders = request.source.requiredHttpHeaders ?? [:]
+        // IPTV panels can refuse a player library's own user agent: a live stream that names none
+        // is sent VLC's, as the official apps' players send it (the web app's `liveHeaders`).
+        if isLive, !options.httpHeaders.keys.contains(where: { $0.caseInsensitiveCompare("User-Agent") == .orderedSame }) {
+            options.httpHeaders["User-Agent"] = "VLC/3.0.21 LibVLC/3.0.21"
+        }
         playURL = url
         playHeaders = options.httpHeaders
         // The engine writes the display criteria itself, following the Apple TV's Match Content setting.
@@ -236,6 +329,7 @@ final class PlayerModel: ObservableObject {
         audioStreamIndex = audio?.index.map(Int32.init)
         let heard = (audio ?? streams.first { $0.type == "Audio" && $0.isDefault == true }
                      ?? streams.first { $0.type == "Audio" })?.language
+        heardLanguage = heard
         if streams.contains(where: { $0.type == "Subtitle" }) {
             options.preferredSubtitleLanguages = []
             if let subtitle = tracks.subtitleStream(in: streams, audioLanguage: heard), let index = subtitle.index {
@@ -250,11 +344,24 @@ final class PlayerModel: ObservableObject {
         }
         // Sound shaped as the Apple TV's settings ask, and its usual delay.
         options.audioShaping = audioShaping
+        // What the Apple TV can't send as it is (TrueHD, DTS) goes out as FLAC, so lossless PCM up
+        // to 7.1, where the settings ask; otherwise Dolby Digital Plus 5.1, which every sink takes.
+        options.audioBridgeMode = lossless ? .lossless : .surroundCompat
+        // ASS and SSA events keep their markup, for libass to draw them as styled.
+        options.preserveASSMarkup = true
         options.audioDelaySeconds = defaultAudioDelay
         // TrueHD Atmos and DTS:X with their heights, rendered for the receiver's speakers and sent to it
         // as Dolby MAT (tvOS 26 and later); off, they play as their 7.1 channels.
         options.objectAudioRendering = speakers.map { .render($0) } ?? .off
         options.isLive = isLive
+        if sequential, !isLive {
+            options.sequentialOrigin = true
+            options.declaredDurationSeconds = declaredDuration.map { max($0 - archiveOffset, 1) }
+        }
+        // HDR10 brighter than the TV is rolled off to its peak (the engine passes the rest by).
+        if toneMapNits > 0, !request.isTrailer {
+            options.videoProcessing = VideoProcessingOptions(targetPeakNits: Double(toneMapNits))
+        }
         if isLive {
             // With either match off, the app writes the TV's mode itself, or leaves it as it is.
             if !(liveDisplay.rate && liveDisplay.range) { options.displayCriteriaOwner = .host }
@@ -262,6 +369,7 @@ final class PlayerModel: ObservableObject {
 
         // The engine is shared: a title starts at the usual delay, whatever the last one was set to.
         audioDelay = defaultAudioDelay
+        if defaultSubtitleDelay != 0 { setSubtitleDelay(defaultSubtitleDelay) }
         overview = request.item.overview
         Task { [weak self] in await self?.loadExtras() }
         AppLog.info("player", "load \(request.item.id) source=\(request.source.ownId) host=\(url.host ?? "?")")
@@ -275,26 +383,152 @@ final class PlayerModel: ObservableObject {
                     loadOptions.upscaleScaler = .lineArt
                     AppLog.info("player", "anime upscaling on")
                 }
-                let start = self.isLive ? nil : self.request.startMs.map { $0 / 1000 }
+                let start = self.isLive || self.sequential ? nil : (self.reopenAt ?? self.request.startMs.map { $0 / 1000 })
                 try await self.engine.load(url: url, startPosition: start, options: loadOptions,
                                            audioSourceStreamIndex: self.audioStreamIndex)
+                // A channel whose sound the engine's own reader identified none of plays silent there:
+                // once more on AVPlayer, which reads the live playlist itself.
+                if self.isLive, !loadOptions.nativeRemoteHLS, self.engine.videoRoute != .remoteBypass,
+                   !self.engine.audioTracks.isEmpty, self.engine.audioTracks.allSatisfy({ $0.channels <= 0 }) {
+                    AppLog.warn("player", "live audio unidentified, loading again on AVPlayer")
+                    loadOptions.nativeRemoteHLS = true
+                    try await self.engine.load(url: url, startPosition: nil, options: loadOptions,
+                                               audioSourceStreamIndex: self.audioStreamIndex)
+                }
                 if self.isLive, self.liveDisplay.rate != self.liveDisplay.range { self.matchLiveDisplay() }
+                // The configuration's subtitle addons, asked for now the title plays rather than before.
+                if !self.isLive, !self.request.isTrailer { Task { [weak self] in await self?.addLaterSubtitles() } }
                 // A watch party's title waits for the group to start it; anything else plays.
                 if let entry = self.request.partyEntry {
                     self.party = PartyFollower(model: self, playlistItemId: entry)
                 } else {
                     self.engine.play()
                 }
+                if self.isLive, self.request.partyEntry == nil { self.nudgeIfFrozen() }
                 self.report("/Sessions/Playing")
+                self.progressTimer?.invalidate()
                 self.progressTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
                     MainActor.assumeIsolated { self?.report("/Sessions/Playing/Progress", event: "TimeUpdate") }
                 }
             } catch is CancellationError {
             } catch {
                 AppLog.warn("player", "load failed: \(error)")
-                self.failure = error.localizedDescription
+                self.fail(error.localizedDescription)
             }
         }
+    }
+
+    /// The engine's stream of this version's usenet release or torrent, closed when the player stops.
+    private var engineStream: String?
+    private var engineURL: URL?
+
+    private func openThroughEngine() {
+        guard EngineHost.available else {
+            fail(L("This version has no address to play."))
+            return
+        }
+        loadTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let opened = try await EngineStreams.shared.open(self.request.source, itemId: self.request.item.id, client: self.client) { [weak self] in
+                    self?.reloadFromEngine()
+                }
+                guard !self.stopped, !Task.isCancelled else {
+                    EngineStreams.shared.close(opened.id)
+                    return
+                }
+                self.engineStream = opened.id
+                self.engineURL = opened.url
+                self.loadTask = nil
+                self.start()
+            } catch is CancellationError {
+            } catch {
+                AppLog.warn("player", "engine stream didn't open: \(error.localizedDescription)")
+                self.fail(error.localizedDescription)
+            }
+        }
+    }
+
+    /// A stream the engine already opened for this version, as a race between versions leaves it.
+    func adopt(_ stream: (id: String, url: URL)) {
+        engineStream = stream.id
+        engineURL = stream.url
+        EngineStreams.shared.onCorrupt(stream.id) { [weak self] in self?.reloadFromEngine() }
+    }
+
+    // MARK: - Failover
+
+    /// Starting playback's first setting: a version that fails is opened again or followed by
+    /// the next (the web app's lib/playback/failover.ts). Not for live, trailers or a party's title.
+    var failover = false
+    /// Plays the next version from a position, telling whether there was one.
+    var nextVersion: ((_ at: Double) async -> Bool)?
+    /// The version has been opened again once since it played.
+    private var reopened = false
+    private var stallTimer: Task<Void, Never>?
+    /// Buffering this long while playing counts as the version failing.
+    private static let stallSeconds: Double = 15
+
+    private var failsOver: Bool { failover && !isLive && !request.isTrailer && request.partyEntry == nil }
+
+    /// A failure: a version that has played is opened again from where it stopped, once; after that,
+    /// or one that never started, the next version plays from the same point; failing all that,
+    /// it shows.
+    private func fail(_ message: String) {
+        guard !stopped, failure == nil else { return }
+        guard failsOver else {
+            failure = message
+            return
+        }
+        if started, !reopened {
+            reopened = true
+            AppLog.info("player", "failover: opening the version again: \(message)")
+            reopenAt = position
+            loadTask?.cancel()
+            loadTask = nil
+            start()
+            return
+        }
+        FailedVersions.note(request.item.id, request.source.ownId)
+        guard let nextVersion else {
+            failure = message
+            return
+        }
+        let at = started ? position : (request.startMs ?? 0) / 1000
+        AppLog.info("player", "failover: \(message); trying the next version")
+        Task { [weak self] in
+            if await nextVersion(at) { return }
+            guard let self, !self.stopped else { return }
+            self.failure = message
+        }
+    }
+
+    /// Watches for a version stuck buffering while it plays.
+    private func watchStalls() {
+        Publishers.CombineLatest4($started, $waiting, $paused, $failure)
+            .map { started, waiting, paused, failure in started && waiting && !paused && failure == nil }
+            .removeDuplicates()
+            .sink { [weak self] stuck in
+                guard let self else { return }
+                self.stallTimer?.cancel()
+                guard stuck, self.failsOver else { return }
+                self.stallTimer = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(Self.stallSeconds))
+                    guard !Task.isCancelled, let self else { return }
+                    self.fail(L("the stream stalled"))
+                }
+            }
+            .store(in: &bag)
+    }
+
+    /// Bytes the engine already gave the player were wrong (a torrent piece that failed its check):
+    /// the stream is read again from where it is, as the web player does.
+    func reloadFromEngine() {
+        guard !stopped, engineURL != nil else { return }
+        reopenAt = position
+        loadTask?.cancel()
+        loadTask = nil
+        start()
     }
 
     /// The segments and the next episode, alongside the load.
@@ -371,10 +605,14 @@ final class PlayerModel: ObservableObject {
     /// A picture of the video at `seconds`: a frame from the engine where it can make one, else the
     /// server's trickplay thumbnail.
     func picture(at seconds: Double) async -> CGImage? {
-        if engine.supportsCacheBackedStills, let frame = await engine.scrubThumbnail(atSeconds: seconds, maxWidth: 480) {
+        if engine.supportsCacheBackedStills,
+           let frame = await engine.scrubThumbnail(atSeconds: seconds - archiveOffset, maxWidth: 480) {
             return frame
         }
-        return await trickplayPicture(at: seconds)
+        if let sheet = await trickplayPicture(at: seconds) { return sheet }
+        guard !isLive, !sequential, !stopped else { return nil }
+        if frames == nil { frames = engine.makeFrameExtractor() }
+        return await frames?.thumbnail(at: seconds, maxWidth: 480)
     }
 
     /// One thumbnail cut from the server's trickplay sheet that holds `seconds`.
@@ -532,6 +770,47 @@ final class PlayerModel: ObservableObject {
         }
     }
 
+    /// The configuration's subtitle addons' files for this version, asked for once it plays: each
+    /// one new to it becomes a track, and where the settings would pick one of them and nothing was
+    /// chosen meanwhile, it shows.
+    private func addLaterSubtitles() async {
+        guard let userId,
+              let named = try? await client.playbackInfo(userId: userId, itemId: request.item.id,
+                                                         sourceId: request.source.ownId, addonSubtitles: true),
+              let match = named.mediaSources?.first(where: { $0.ownId == request.source.ownId }) ?? named.mediaSources?.first,
+              !stopped else { return }
+        let known = Set(serverStreams().compactMap(\.deliveryUrl))
+        let fresh = (match.mediaStreams ?? []).filter { stream in
+            stream.type == "Subtitle" && stream.isExternal == true
+                && stream.deliveryUrl.map { !known.contains($0) && client.absolute($0) != nil } == true
+        }
+        guard !fresh.isEmpty else { return }
+        let shownBefore = engine.activeSubtitleTrackIndex
+        for stream in fresh {
+            guard let address = stream.deliveryUrl, let url = client.absolute(address) else { continue }
+            let track = engine.addExternalSubtitleTrack(ExternalSubtitleTrack(
+                url: url, name: stream.displayTitle ?? stream.title, language: stream.language,
+                isForced: stream.isForced ?? false, httpHeaders: [:]))
+            laterStreams.append(stream)
+            if let index = stream.index { laterTrackIDs[index] = track.id }
+        }
+        AppLog.info("player", "\(fresh.count) addon subtitles added")
+        // Adding a track can make the engine pick by language; the settings' own pick decides.
+        guard !subtitleChosen, !["None", "OnlyForced"].contains(tracks.subtitleMode) else {
+            if engine.activeSubtitleTrackIndex != shownBefore {
+                if let shownBefore { engine.selectSubtitleTrack(index: shownBefore) } else { engine.clearSubtitle() }
+            }
+            return
+        }
+        let all = (request.source.mediaStreams ?? []) + fresh
+        if let pick = tracks.subtitleStream(in: all, audioLanguage: heardLanguage),
+           let index = pick.index, fresh.contains(where: { $0.index == index }), let id = laterTrackIDs[index] {
+            engine.selectSubtitleTrack(index: id)
+        } else if engine.activeSubtitleTrackIndex != shownBefore {
+            if let shownBefore { engine.selectSubtitleTrack(index: shownBefore) } else { engine.clearSubtitle() }
+        }
+    }
+
     /// The configuration's subtitle addons' files, registered as tracks the user can pick.
     private func serverSubtitles() -> [ExternalSubtitleTrack] {
         serverStreams().compactMap { stream in
@@ -597,11 +876,81 @@ final class PlayerModel: ObservableObject {
         wroteCriteria = true
     }
 
+    /// A channel that loads but doesn't move a few seconds later is paused and played once, which
+    /// starts most that stall at their first frame.
+    private func nudgeIfFrozen() {
+        let from = position
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(6))
+            guard let self, !self.stopped, !self.paused, self.position - from < 1 else { return }
+            AppLog.warn("player", "live channel moved \(self.position - from) s in 6 s; pausing and playing it once")
+            self.engine.pause()
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !self.stopped else { return }
+            self.engine.play()
+        }
+    }
+
+    /// Where a title opened again from scratch carries on from, over where it was asked to start.
+    private var reopenAt: Double?
+
+    /// Back from the Home screen: the engine released the video as the app left (AE's background
+    /// behaviour on tvOS), so it's loaded again where it was, and waits paused, as Apple TV apps
+    /// come back. Without this the player stayed on its spinner. A channel, or anything the engine
+    /// can't rebuild in place, is opened again: a channel live, a catch-up archive from its minute.
+    private func restoreAfterBackground() {
+        guard !stopped, engine.needsForegroundVideoRestore else { return }
+        let at = position
+        AppLog.info("player", "back from the background: restoring at \(Int(at))s")
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.engine.reloadAtCurrentPosition()
+                // In a watch party the group says whether it plays.
+                if self.party == nil { self.engine.pause() }
+            } catch {
+                AppLog.warn("player", "restore failed (\(error.localizedDescription)); opening again")
+                guard !self.stopped else { return }
+                if let archive = self.archive {
+                    // The archive asked for again from the minute it was at.
+                    self.archiveOffset = archive.offset(for: at)
+                    self.loadTask?.cancel()
+                    self.loadTask = nil
+                    self.start()
+                } else {
+                    self.reopenAt = self.isLive ? nil : at
+                    self.loadTask?.cancel()
+                    self.loadTask = nil
+                    self.start()
+                }
+            }
+        }
+    }
+
     /// A seek the party's timeline asks for, past the controls that would ask the group.
     func followSeek(_ seconds: Double) {
         let target = min(max(seconds, 0), max(duration - 1, 0))
         position = target
-        Task { await engine.seek(to: target) }
+        engineSeek(target)
+    }
+
+    /// The engine's seek, or for a catch-up archive, where the session can't reach: the archive
+    /// asked for again from that minute.
+    private func engineSeek(_ target: Double) {
+        guard let archive else {
+            Task { await engine.seek(to: target) }
+            return
+        }
+        let local = target - archiveOffset
+        if local >= 0, let held = engine.residentRanges.last, held.contains(local) {
+            Task { await engine.seek(to: local) }
+            return
+        }
+        archiveOffset = archive.offset(for: target)
+        AppLog.info("player", "catch-up: reopening the archive \(Int(archiveOffset))s in")
+        loadTask?.cancel()
+        loadTask = nil
+        start()
     }
 
     // MARK: Holding left or right
@@ -655,7 +1004,8 @@ final class PlayerModel: ObservableObject {
         scrubTask?.cancel()
         scrubDirection = direction
         scrubTarget = scrubTarget ?? position
-        let tick = 0.2
+        scrubLevel = 0
+        let tick = 1.0 / 30
         scrubTask = Task { [weak self] in
             var held = 0.0
             while !Task.isCancelled {
@@ -670,13 +1020,97 @@ final class PlayerModel: ObservableObject {
         }
     }
 
+    /// Letting go: playing, it goes there; paused, the place waits for Select, as Apple's player's.
     func endScrub() {
         scrubTask?.cancel()
         scrubTask = nil
         scrubDirection = 0
+        scrubSpeed = 0
+        scrubLevel = 0
+        if paused, scrubTarget != nil {
+            pending = true
+            return
+        }
         if let target = scrubTarget { seek(to: target) }
         scrubTarget = nil
+    }
+
+    // MARK: A place picked while paused
+
+    /// A place picked on the timeline while paused that isn't gone to yet: Select goes there and
+    /// plays, Back leaves it, as in Apple's player and Plex's.
+    @Published private(set) var pending = false
+
+    /// Moves the picked place by `seconds`, from where it is or from where the video is.
+    func movePending(_ seconds: Double) {
+        scrubTarget = min(max((scrubTarget ?? position) + seconds, 0), max(duration - 1, 0))
+        pending = true
+    }
+
+    // MARK: Clicking to scrub
+
+    /// The speeds clicks step through, as Apple's player's fast forward and rewind do.
+    private static let scrubLevels: [Double] = [10, 30, 60, 120]
+    /// The speed clicks have set: 0 still, 1 to 4 forward, -1 to -4 back.
+    private var scrubLevel = 0
+    private var lastStep = Date.distantPast
+    var clickScrubbing: Bool { scrubLevel != 0 }
+
+    /// A click while scrubbing by clicks: the same way runs faster, the other way slower and then
+    /// back. The scrub runs on between clicks, smoothly, until Select goes there or Back leaves it.
+    func stepScrub(_ direction: Int) {
+        let now = Date()
+        // A direction held repeats its move quickly; those aren't each a click.
+        if scrubLevel != 0, now.timeIntervalSince(lastStep) < 0.2 { return }
+        lastStep = now
+        var level = scrubLevel + direction
+        if level == 0 { level = direction }
+        level = min(max(level, -Self.scrubLevels.count), Self.scrubLevels.count)
+        scrubLevel = level
+        scrubTarget = scrubTarget ?? position
+        pending = true
+        let rate = Double(level.signum()) * Self.scrubLevels[abs(level) - 1]
+        scrubSpeed = Int(rate)
+        scrubTask?.cancel()
+        scrubDirection = 0
+        let tick = 1.0 / 30
+        scrubTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let next = (self.scrubTarget ?? self.position) + rate * tick
+                let end = max(self.duration - 1, 0)
+                self.scrubTarget = min(max(next, 0), end)
+                // At either end it stops there, still waiting for Select.
+                if next <= 0 || next >= end {
+                    self.stopClickScrub()
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(Int(tick * 1000)))
+            }
+        }
+    }
+
+    private func stopClickScrub() {
+        scrubTask?.cancel()
+        scrubTask = nil
+        scrubLevel = 0
         scrubSpeed = 0
+    }
+
+    /// Goes to the picked place.
+    func commitPending() {
+        stopClickScrub()
+        let target = scrubTarget
+        pending = false
+        scrubTarget = nil
+        if let target { seek(to: target) }
+    }
+
+    /// Stays where the video is.
+    func cancelPending() {
+        stopClickScrub()
+        pending = false
+        scrubTarget = nil
     }
 
     // MARK: Swiping while paused
@@ -696,11 +1130,10 @@ final class PlayerModel: ObservableObject {
         scrubTarget = min(max(swipeFrom + share * span, 0), max(duration - 1, 0))
     }
 
-    /// Lifting the finger seeks there once; playback stays paused.
+    /// Lifting the finger leaves the place picked, for Select to go to or Back to leave.
     func endSwipe() {
         swipeFrom = nil
-        if let target = scrubTarget { seek(to: target) }
-        scrubTarget = nil
+        if scrubTarget != nil { pending = true }
     }
 
     func seek(to seconds: Double) {
@@ -710,7 +1143,7 @@ final class PlayerModel: ObservableObject {
             return
         }
         position = target
-        Task { await engine.seek(to: target) }
+        engineSeek(target)
     }
 
     func setSpeed(_ value: Double) {
@@ -807,12 +1240,15 @@ final class PlayerModel: ObservableObject {
         let streams = request.source.mediaStreams ?? []
         if let stream = streams.first(where: { $0.index == index }), stream.isExternal == true {
             if let at = serverStreams().firstIndex(of: stream) { selectSubtitle(AetherEngine.externalSubtitleTrackIDBase + at) }
+        } else if let later = laterTrackIDs[index] {
+            selectSubtitle(later)
         } else if subtitleTracks.contains(where: { $0.id == index }) {
             selectSubtitle(index)
         }
     }
 
     func selectSubtitle(_ id: Int?) {
+        subtitleChosen = true
         if let id { engine.selectSubtitleTrack(index: id) } else { engine.clearSubtitle() }
         if remember.subtitles, let userId {
             let track = id.flatMap { id in subtitleTracks.first { $0.id == id } }
@@ -866,6 +1302,9 @@ final class PlayerModel: ObservableObject {
         party = nil
         progressTimer?.invalidate()
         loadTask?.cancel()
+        stallTimer?.cancel()
+        if let engineStream { EngineStreams.shared.close(engineStream) }
+        engineStream = nil
         if reported {
             let payload = body()
             let client = client
@@ -874,6 +1313,8 @@ final class PlayerModel: ObservableObject {
         stopped = true
         syncTask?.cancel()
         indexTask?.cancel()
+        if let frames { Task { await frames.shutdown() } }
+        frames = nil
         bag.removeAll()
         overlay.clear()
         // The plain stop returns the TV to its default mode for the app's own screens.

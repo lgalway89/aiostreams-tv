@@ -51,6 +51,8 @@ struct Item: Decodable, Identifiable, Hashable {
     var parentBackdropItemId: String?
     var parentBackdropImageTags: [String]?
     var seriesPrimaryImageTag: String?
+    /// Width over height of its primary image, which tells a collection with landscape art.
+    var primaryImageAspectRatio: Double?
     var parentThumbItemId: String?
     var parentThumbImageTag: String?
     var parentLogoItemId: String?
@@ -81,6 +83,21 @@ struct Item: Decodable, Identifiable, Hashable {
     /// letter of dictionary keys, so `ImageTags.Primary` arrives as `primary`.
     func tag(_ kind: String) -> String? {
         imageTags?[kind.prefix(1).lowercased() + kind.dropFirst()] ?? imageTags?[kind]
+    }
+
+    /// The shape its art was made for, as the web app tells it (lib/artwork/urls.ts cardShape).
+    enum CardShape { case poster, landscape, square }
+
+    var cardShape: CardShape {
+        let ratio = primaryImageAspectRatio ?? 0.6666
+        if ratio > 1.2 { return .landscape }
+        return ratio > 0.85 ? .square : .poster
+    }
+
+    /// Whether most of a row's or grid's cards are landscape, which makes them all landscape
+    /// (components/media/items-row.tsx, mixed-grid.tsx).
+    static func landscape(_ items: [Item]) -> Bool {
+        !items.isEmpty && items.filter { $0.cardShape == .landscape }.count * 2 > items.count
     }
 
     var isEpisode: Bool { type == "Episode" }
@@ -232,6 +249,13 @@ struct SourceExtension: Decodable, Hashable {
     var size: Int64?
     var releaseGroup: String?
     var resolution: String?
+    /// A usenet release this device streams itself, through AIOStreams' engine (EngineStreams),
+    /// from the usenet servers the configuration names. Listed only when the request says
+    /// `EnableUsenet`.
+    var usenet: UsenetRelease?
+    /// A torrent this device streams itself from its peers, listed only when the request says
+    /// `EnableTorrents`.
+    var torrent: TorrentRelease?
     /// The parsed parts a version badge also reads (lib/versions.ts versionText).
     var quality: StringList?
     var encode: StringList?
@@ -256,6 +280,19 @@ struct StringList: Decodable, Hashable {
             values = []
         }
     }
+}
+
+struct TorrentRelease: Decodable, Hashable {
+    var infoHash: String
+    var fileIdx: Int?
+    /// Trackers and other places peers are found, besides the DHT.
+    var sources: [String]?
+}
+
+struct UsenetRelease: Decodable, Hashable {
+    var nzbUrl: String
+    /// `nntps://user:password@host:port/connections` for each server.
+    var servers: [String]
 }
 
 /// A stretch of a title the server knows: an intro, recap, credits, preview or ad (Jellyfin's
@@ -391,7 +428,13 @@ struct PublicSystemInfo: Decodable {
 /// relay it suggests otherwise.
 struct ServerExtension: Decodable {
     var features: [String: Int]?
+    /// The configuration's picture, which the server picker shows on its card.
+    var logo: String?
     var parties: Parties?
+    /// The server's own CSS, which the web app puts before the user's (Use the server's CSS).
+    var css: String?
+    /// The community site CSS items come from.
+    var community: String?
 
     struct Parties: Decodable {
         /// `off`, `users` or `public`: who besides its own users may use its relay.
@@ -549,9 +592,16 @@ struct JellyfinClient: Sendable {
         }
         let data: Data
         let response: URLResponse
+        let began = Date()
+        // A server answering slowly holds up whatever waits on it: named in the log, with how long.
+        defer {
+            let took = Date().timeIntervalSince(began)
+            if took > 5 { AppLog.warn("api", "slow: \(method) \(path) took \(String(format: "%.1f", took)) s") }
+        }
         do {
             (data, response) = try await URLSession.shared.data(for: request)
         } catch {
+            AppLog.warn("api", "\(method) \(path) failed after \(String(format: "%.1f", Date().timeIntervalSince(began))) s: \(error.localizedDescription)")
             throw JellyfinError(status: 0, message: L("Can't reach the server"))
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -589,6 +639,15 @@ struct JellyfinClient: Sendable {
         return image(item.id, .primary, tag: item.tag("Primary"), height: height)
     }
 
+    /// A card's picture in its shape: a landscape card takes the thumb made for it before the
+    /// primary image (lib/artwork/urls.ts cardImages).
+    func card(_ item: Item, shape: Item.CardShape, height: Int) -> URL? {
+        if shape == .landscape, !item.isEpisode, let tag = item.tag("Thumb") {
+            return image(item.id, .thumb, tag: tag, height: height)
+        }
+        return poster(item, height: height)
+    }
+
     /// A title's logo artwork, or its show's, where it has one.
     func logo(_ item: Item, width: Int) -> URL? {
         if let tag = item.tag("Logo") { return image(item.id, .logo, tag: tag, width: width) }
@@ -623,7 +682,8 @@ struct JellyfinClient: Sendable {
     ]
 
     /// The version list, or with `sourceId` one version with its subtitles from subtitle addons.
-    func playbackInfo(userId: String, itemId: String, sourceId: String? = nil, refresh: Bool = false) async throws -> PlaybackInfo {
+    func playbackInfo(userId: String, itemId: String, sourceId: String? = nil, refresh: Bool = false,
+                      addonSubtitles: Bool = false) async throws -> PlaybackInfo {
         var body: [String: Any] = [
             "UserId": userId,
             "DeviceProfile": Self.deviceProfile,
@@ -635,10 +695,28 @@ struct JellyfinClient: Sendable {
             body["MediaSourceId"] = sourceId
         } else {
             body["Fresh"] = true
-            body["SkipSubtitles"] = true
         }
+        // Addon subtitles are asked for once a version plays (the web app's useLaterSubtitles), so a
+        // version opens without waiting for them; `addonSubtitles` asks for them.
+        if !addonSubtitles { body["SkipSubtitles"] = true }
         if refresh { body["Refresh"] = true }
+        // Usenet and torrent versions, which the app's own engine streams, as the web app asks for
+        // them where its host has one (playback-info.ts).
+        if EngineStreams.usenet { body["EnableUsenet"] = true }
+        if EngineStreams.torrents { body["EnableTorrents"] = true }
         return try await post("/Items/\(itemId)/PlaybackInfo", ["userId": userId], body: body)
+    }
+
+    /// Which of a release's files plays, as the server picks it for the episode or film; nil
+    /// leaves it to the caller (the web app's `chooseFile`).
+    func chooseFile(itemId: String, sourceId: String, files: [(name: String, size: Int64)]) async -> Int? {
+        struct Answer: Decodable { var index: Int? }
+        let body: [String: Any] = [
+            "MediaSourceId": sourceId,
+            "Files": files.map { ["Name": $0.name, "Size": $0.size] },
+        ]
+        let answer: Answer? = try? await post("/Items/\(itemId)/ChooseFile", body: body)
+        return answer?.index
     }
 
     /// The version's own address where it has one, which outlives this session; the stream route otherwise.

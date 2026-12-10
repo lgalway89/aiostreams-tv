@@ -44,12 +44,15 @@ struct VersionsView: View {
                     .stroke(.white.opacity(0.1), lineWidth: Theme.px(1))
             )
             .shadow(color: .black.opacity(0.6), radius: Theme.px(40))
+            .css("dialog", ["data-name": "versions"])
         }
+        .cssRoot(CustomStyles.shared.pageRoot)
         .foregroundStyle(.white)
         .task { await load(refresh: false) }
         .onExitCommand { dismiss() }
         // The background from artwork follows the title being chosen for.
         .washed(by: choice.item)
+        .artPageOver("item")
     }
 
     /// The title's art, faded into the panel behind its header.
@@ -67,6 +70,7 @@ struct VersionsView: View {
         .frame(height: Theme.px(180))
         .clipped()
         .allowsHitTesting(false)
+        .css("versions-banner")
     }
 
     private var header: some View {
@@ -81,6 +85,7 @@ struct VersionsView: View {
             }
             HStack(spacing: Theme.px(8)) {
                 Text(info == nil ? L("Finding versions") : L("%ld versions", sources.count))
+                    .css("versions-count")
                     .font(Theme.font(Theme.sm))
                     .foregroundStyle(Theme.gray400)
                 Spacer()
@@ -91,6 +96,7 @@ struct VersionsView: View {
                 }
                 .buttonStyle(CircleIconStyle())
                 .disabled(info == nil && error == nil)
+                .css("versions-action", ["data-name": "search-again"])
             }
             .focusSection()
             if let resumeMs {
@@ -103,8 +109,10 @@ struct VersionsView: View {
                 .padding(Theme.px(4))
                 .background(Capsule().fill(.black.opacity(0.4)))
                 .focusSection()
+                .css("versions-start")
             }
         }
+        .css("versions-header")
         .padding(.horizontal, Theme.px(20))
         .padding(.top, Theme.px(20))
         .padding(.bottom, Theme.px(12))
@@ -124,8 +132,10 @@ struct VersionsView: View {
                         .buttonStyle(VersionCardStyle())
                         .disabled(opening != nil)
                         .focused($focusedVersion, equals: source.ownId)
+                        .css("version", focused: focusedVersion == source.ownId)
                     }
                 }
+                .css("versions-list")
                 .padding(.horizontal, Theme.px(20))
                 .padding(.vertical, Theme.px(12))
             }
@@ -224,6 +234,7 @@ private struct VersionCard: View {
                 }
             }
             .frame(width: Theme.px(36), height: Theme.px(36))
+            .css("version-play-icon")
             VStack(alignment: .leading, spacing: Theme.px(4)) {
                 if !badges.isEmpty {
                     HStack(spacing: Theme.px(6)) {
@@ -231,10 +242,12 @@ private struct VersionCard: View {
                     }
                 }
                 folderMarked(source.label, folder: Color(red: 0.99, green: 0.80, blue: 0.13))
+                    .css("version-name")
                     .font(Theme.font(Theme.base, .medium))
                     .multilineTextAlignment(.leading)
                 if let description = source.aiostreams?.description, !description.isEmpty {
                     Text(description)
+                        .css("version-description")
                         .font(Theme.font(Theme.sm))
                         .foregroundStyle(Theme.gray300)
                         .multilineTextAlignment(.leading)

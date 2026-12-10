@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Photographs both apps in Apple's simulators against the demo server (tools/demo-server), whose
-# catalogue and artwork are made up, so the pictures show no one's films, servers or accounts.
+# catalogue is real films and shows that anyone may show, so the pictures show no one's servers or
+# accounts.
 #
 #   scripts/screenshots.sh      # writes build/screenshots/*.png
+#   ONLY=tv scripts/screenshots.sh   # the Apple TV's only
 #
 # Needs macOS with Xcode and its iOS and tvOS simulators, XcodeGen, ffmpeg and Pillow, and the web
 # app built into AIOStreams/Resources/web (scripts/build-web.sh).
@@ -17,6 +19,8 @@ mkdir -p "$out"
 
 port=8096
 server="http://127.0.0.1:$port/jellyfin"
+# The catalogue's artwork, from Wikimedia Commons (not kept in the repository).
+python3 tools/demo-server/fetch-artwork.py
 tools/demo-server/make-video.sh
 python3 tools/demo-server/server.py --port "$port" > "$here/build/demo-server.log" 2>&1 &
 server_pid=$!
@@ -25,8 +29,8 @@ for _ in $(seq 1 30); do curl -sf "$server/System/Info/Public" >/dev/null && bre
 
 # The demo catalogue's ids, as the server makes them.
 id() { python3 -c "import sys; sys.path.insert(0, 'tools/demo-server'); import server; print(server.make_id(*sys.argv[1:]))" "$@"; }
-show=$(id show "Signal & Noise")
-movie=$(id movie "Northern Lights")
+show=$(id show Caminandes)
+movie=$(id movie Sintel)
 source=$(id src 0 "$movie")
 user=$(id user Alex)
 server_id=$(python3 -c "import sys; sys.path.insert(0, 'tools/demo-server'); import server; print(server.SERVER_ID)")
@@ -37,9 +41,14 @@ xcodegen generate
 build() {
   xcodebuild build -project AIOStreams.xcodeproj -scheme "$1" -configuration Debug \
     -destination "generic/platform=$2" -derivedDataPath "$derived" \
-    ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO | tail -3
+    ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO > "$here/build/xcodebuild-$1.log" 2>&1 || {
+    # The compiler's own errors, which the end of the log leaves out.
+    grep -E "error:|BUILD FAILED" "$here/build/xcodebuild-$1.log" | head -40
+    return 1
+  }
+  tail -1 "$here/build/xcodebuild-$1.log"
 }
-build AIOStreams "iOS Simulator"
+[ "${ONLY:-}" = tv ] || build AIOStreams "iOS Simulator"
 build AIOStreamsTV "tvOS Simulator"
 ios_app="$derived/Build/Products/Debug-iphonesimulator/AIOStreams.app"
 tv_app="$derived/Build/Products/Debug-appletvsimulator/AIOStreamsTV.app"
@@ -71,9 +80,11 @@ prepare() {
 shot() {
   local udid="$1" bundle="$2" name="$3" wait="$4"
   shift 4
+  [ -z "${SHOT:-}" ] || [ "$name" = "$SHOT" ] || return 0
   xcrun simctl terminate "$udid" "$bundle" 2>/dev/null || true
   xcrun simctl launch "$udid" "$bundle" -demoServer "$server" "$@" >/dev/null
   sleep "$wait"
+  xcrun simctl spawn "$udid" launchctl list | grep -q "$bundle" || echo "::warning::$name: the app is no longer running"
   xcrun simctl io "$udid" screenshot "$out/$name.png" >/dev/null
   echo "captured $name"
 }
@@ -91,7 +102,15 @@ shot "$tv" $tvid tv-movie 14 -demoScreen movie -demoItem "$movie"
 shot "$tv" $tvid tv-versions 14 -demoScreen versions -demoItem "$movie"
 shot "$tv" $tvid tv-player 20 -demoScreen player -demoItem "$movie"
 shot "$tv" $tvid tv-settings 12 -demoScreen settings
+# Settings with Custom CSS that styles by focus, as themes do.
+shot "$tv" $tvid tv-settings-css 12 -demoScreen settings -demoCss \
+  '[data-ui]:focus { color: #f0abfc; border-radius: 12px } [data-ui="settings-tab"][data-selected] { background: rgba(255,255,255,.1) } [data-ui="settings-card-item"]:focus { filter: brightness(1.2) } [data-ui="settings-card"]:nth-child(2) { opacity: .9 } :root { --brand: #d946ef }'
+shot "$tv" $tvid tv-loading 12 -demoScreen loading -demoItem "$(id ep Caminandes 1 2)"
+shot "$tv" $tvid tv-collections 14 -demoScreen discover -demoItem "$(id view collections)"
 xcrun simctl shutdown "$tv" || true
+# Crash reports the simulators' apps left, for working out why one quit.
+cp ~/Library/Logs/DiagnosticReports/*.ips "$out/" 2>/dev/null || true
+[ "${ONLY:-}" = tv ] && { ls -l "$out"; exit 0; }
 
 # iPhone and iPad: the web app, signed in to the demo server.
 web() {

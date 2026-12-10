@@ -19,8 +19,6 @@ struct PlayerScreen: View {
     /// The episode a version is being found for, to play on in.
     @State private var finding: Item?
     /// Versions of this title that failed here, and whether the next is being found.
-    @State private var tried: (item: String, ids: Set<String>) = ("", [])
-    @State private var retrying = false
 
     var body: some View {
         Group {
@@ -30,30 +28,16 @@ struct PlayerScreen: View {
                     // A new title starts the controls over.
                     .id(model.request.id)
             } else {
-                Color.black
+                LoadingSplash(item: request.item)
             }
         }
         .ignoresSafeArea()
-        .overlay(alignment: .bottom) {
-            if retrying {
-                HStack(spacing: Theme.px(12)) {
-                    ProgressView()
-                    Text(L("That version didn't play. Trying the next one…")).font(Theme.font(Theme.base, .medium))
-                }
-                .padding(.horizontal, Theme.px(20))
-                .padding(.vertical, Theme.px(12))
-                .background(Capsule().fill(Color(white: 17 / 255).opacity(0.95)))
-                .padding(.bottom, Theme.px(40))
-            } else if let finding {
-                HStack(spacing: Theme.px(12)) {
-                    ProgressView()
-                    Text(L("Finding a version of %@…", "\(finding.displayTitle)")).font(Theme.font(Theme.base, .medium))
-                }
-                .padding(.horizontal, Theme.px(20))
-                .padding(.vertical, Theme.px(12))
-                .background(Capsule().fill(Color(white: 17 / 255).opacity(0.95)))
-                .padding(.bottom, Theme.px(40))
-            }
+        // `html.playing`, as the web app's root is while its player fills the window.
+        .cssPage("player")
+        .cssRoot(CustomStyles.shared.playingRoot)
+        // The next title's splash while its version is found.
+        .overlay {
+            if let finding { LoadingSplash(item: finding) }
         }
         // The party stopped this title, or moved on: its player closes.
         .onReceive(PartyFollow.shared.$bound) { bound in
@@ -68,15 +52,42 @@ struct PlayerScreen: View {
                 model = existing
                 TVPictureInPicture.shared.restored()
             } else {
-                await start(request)
+                await start(request, racing: true)
             }
         }
     }
 
-    private func start(_ request: PlayRequest) async {
+    private func start(_ request: PlayRequest, racing: Bool = false) async {
         guard let client = session.client else { return }
         // A title in Picture in Picture gives way to this one.
         TVPictureInPicture.shared.stop()
+        var request = request
+        var opened: (id: String, url: URL)?
+        // Versions starting at once, where the settings ask for more than one.
+        if racing, prefs.failover, prefs.failoverParallel > 1, !request.isTrailer, !request.item.isChannel,
+           request.partyEntry == nil, request.source.isInfiniteStream != true {
+            let item = request.item
+            let first = request.source
+            let race = VersionRace(client: client, itemId: item.id, first: first, parallel: prefs.failoverParallel,
+                                   stagger: Double(prefs.failoverStagger), grace: Double(prefs.failoverGrace)) { [session] in
+                guard let userId = session.userId,
+                      let info = try? await client.playbackInfo(userId: userId, itemId: item.id) else { return [] }
+                let sources = (info.mediaSources ?? []).filter { $0.aiostreams?.ytId == nil }
+                return FailedVersions.after(first, in: sources, itemId: item.id)
+            }
+            let won = await race.run()
+            if Task.isCancelled {
+                if let stream = won?.stream { EngineStreams.shared.close(stream.id) }
+                return
+            }
+            // None got ready: the first plays as usual, and fails over from there.
+            if let won {
+                opened = won.stream
+                if won.source.ownId != first.ownId {
+                    request = await named(request, won.source)
+                }
+            }
+        }
         // The show's pick, as the web app keeps it, over the account's rules.
         if let userId = session.userId { await ShowPicks.shared.load(client: client, userId: userId) }
         let base = prefs.trackRules(audioLanguages: request.audioLanguages)
@@ -89,61 +100,66 @@ struct PlayerScreen: View {
             baseTracks: base,
             remember: (prefs.rememberAudio, prefs.rememberSubtitles),
             audioShaping: prefs.audioShaping,
+            lossless: prefs.losslessAudio,
             audioDelay: Double(prefs.audioDelayMs) / 1000,
+            subtitleDelay: Double(prefs.subtitleDelayMs) / 1000,
             liveDisplay: (prefs.liveMatchFrameRate, prefs.liveMatchDynamicRange),
             look: prefs.subtitleLook,
             speakers: prefs.speakers,
             animeUpscaling: prefs.animeUpscaling,
+            toneMapNits: prefs.toneMapNits,
             userId: session.userId,
             rules: prefs.playerRules,
             autoSyncSubtitles: prefs.autoSyncSubtitles
         )
         player.scrubPreviews = prefs.seekPreviews
-        player.onFailure = { _ in Task { await skipDead(player) } }
+        player.failover = prefs.failover
+        player.nextVersion = { [weak player] at in
+            guard let player else { return false }
+            return await moveOn(from: player, at: at)
+        }
+        if let opened { player.adopt(opened) }
         model = player
         player.start()
-        // A link that never starts (no error, just waiting) counts as dead after 30 seconds.
-        if !request.isTrailer {
-            Task {
-                // A live link starts in seconds or not at all, so it gets less time.
-                try? await Task.sleep(for: .seconds(request.item.isChannel ? 20 : 30))
-                if model === player, !player.started, player.failure == nil { await skipDead(player) }
-            }
-        }
     }
 
-    /// Plays the next version in the list when this one fails or never starts, from where it got to,
-    /// as Nuvio Arc's "dead links skipped": up to four tries per title, then the failure shows.
-    private func skipDead(_ current: PlayerModel) async {
-        guard prefs.skipDeadVersions, !retrying, model === current, !current.request.isTrailer,
-              current.request.partyEntry == nil, let client = session.client, let userId = session.userId else { return }
-        let item = current.request.item
-        if tried.item != item.id { tried = (item.id, []) }
-        tried.ids.insert(current.request.source.ownId)
-        guard tried.ids.count <= 4 else { return }
-        retrying = true
-        defer { retrying = false }
-        let info = try? await client.playbackInfo(userId: userId, itemId: item.id)
-        let sources = (info?.mediaSources ?? []).filter { $0.aiostreams?.ytId == nil }
-        let at = sources.firstIndex { $0.ownId == current.request.source.ownId } ?? -1
-        guard model === current,
-              let next = (sources.dropFirst(at + 1) + sources.prefix(max(at, 0))).first(where: { !tried.ids.contains($0.ownId) })
-        else { return }
-        var chosen = next
-        var playSession = info?.playSessionId
-        if let named = try? await client.playbackInfo(userId: userId, itemId: item.id, sourceId: next.ownId),
-           let match = named.mediaSources?.first(where: { $0.ownId == next.ownId }) ?? named.mediaSources?.first {
+    /// The request for another version of the same title, named again for its subtitles, which
+    /// resuming then goes back to.
+    private func named(_ request: PlayRequest, _ source: MediaSource) async -> PlayRequest {
+        var chosen = source
+        var playSession = request.playSessionId
+        if let client = session.client, let userId = session.userId,
+           let info = try? await client.playbackInfo(userId: userId, itemId: request.item.id, sourceId: source.ownId),
+           let match = info.mediaSources?.first(where: { $0.ownId == source.ownId }) ?? info.mediaSources?.first {
             chosen = match
-            playSession = named.playSessionId ?? playSession
+            playSession = info.playSessionId ?? playSession
         }
-        guard model === current else { return }
-        AppLog.warn("player", "version failed, trying the next: \(next.label)")
-        LastVersions.set(item.id, chosen)
-        // Live, there's no place to carry on from: the next link starts at the live edge.
-        let resume = current.isLive ? nil : current.started && current.position > 5 ? current.position * 1000 : current.request.startMs
+        LastVersions.set(request.item.id, chosen)
+        var next = PlayRequest(item: request.item, source: chosen, playSessionId: playSession, startMs: request.startMs, queue: request.queue)
+        next.audioLanguages = request.audioLanguages
+        return next
+    }
+
+    /// A version that failed gives way to the next one in the list that hasn't, from `at` seconds.
+    private func moveOn(from current: PlayerModel, at: Double) async -> Bool {
+        guard model === current, let client = session.client, let userId = session.userId else { return false }
+        let item = current.request.item
+        guard let info = try? await client.playbackInfo(userId: userId, itemId: item.id) else { return false }
+        let sources = (info.mediaSources ?? []).filter { $0.aiostreams?.ytId == nil }
+        guard let next = FailedVersions.after(current.request.source, in: sources, itemId: item.id).first else {
+            AppLog.info("player", "failover: no version left")
+            return false
+        }
+        var request = current.request
+        request = PlayRequest(item: item, source: request.source, playSessionId: request.playSessionId,
+                              startMs: at > 0 ? at * 1000 : request.startMs, queue: request.queue)
+        request.audioLanguages = current.request.audioLanguages
+        let moved = await named(request, next)
+        guard model === current else { return false }
+        AppLog.info("player", "failover: playing the next version")
         current.stop()
-        await start(PlayRequest(item: item, source: chosen, playSessionId: playSession, startMs: resume,
-                                queue: current.request.queue, audioLanguages: current.request.audioLanguages))
+        await start(moved)
+        return true
     }
 
     /// Plays the next episode here, in the version that carries on from this one: the same binge
@@ -203,7 +219,7 @@ struct PlayerScreen: View {
               var source = info.mediaSources?.first else { return }
         var playSession = info.playSessionId
         // Named, as when a channel is chosen from Live TV, for its stream in full.
-        if let named = try? await client.playbackInfo(userId: userId, itemId: next.id, sourceId: source.ownId),
+        if let named = try? await client.playbackInfo(userId: userId, itemId: next.id, sourceId: source.ownId, addonSubtitles: true),
            let match = named.mediaSources?.first(where: { $0.ownId == source.ownId }) ?? named.mediaSources?.first {
             source = match
             playSession = named.playSessionId ?? playSession
@@ -239,8 +255,6 @@ private struct PlayerChrome: View {
     var changeChannel: (Int) -> Void = { _ in }
     /// The stats over the video's corner.
     @State private var stats = false
-    /// Select was held for faster playback, so its letting go isn't a press.
-    @State private var heldSelect = false
 
     @EnvironmentObject private var session: Session
     @EnvironmentObject private var prefs: Preferences
@@ -251,6 +265,9 @@ private struct PlayerChrome: View {
     @State private var freshTask: Task<Void, Never>?
     /// "Skipped intro", after a skip the settings made.
     @State private var notice: String?
+    /// The brief icon a pause, play or skip shows while the controls stay hidden, as the web app's.
+    @State private var glance: String?
+    @State private var glanceTask: Task<Void, Never>?
     @State private var noticeTask: Task<Void, Never>?
     /// Back hid the up next offer; seeking back before it brings it back.
     @State private var upNextDismissed = false
@@ -274,7 +291,6 @@ private struct PlayerChrome: View {
     @State private var pressHeld = false
     /// The last few left or right moves, which come quickly over and over while a direction is held.
     @State private var lastMove: (direction: Int, at: Date, count: Int)?
-    @State private var moveHoldEnd: Task<Void, Never>?
     /// A swipe along the bar in progress, or just finished.
     @State private var swiping = false
     @State private var swipeSettled: Task<Void, Never>?
@@ -287,22 +303,22 @@ private struct PlayerChrome: View {
     /// directions that repeat their move while held. Returns whether it went to a scrub.
     private func moved(_ direction: Int) -> Bool {
         if pressHeld || swiping { return true }
+        // Clicks while scrubbing by clicks change its speed, as fast forward does in Apple's player.
+        if model.clickScrubbing {
+            model.stepScrub(direction)
+            return true
+        }
         let now = Date()
         var count = 1
         if let last = lastMove, last.direction == direction, now.timeIntervalSince(last.at) < 0.4 {
             count = last.count + 1
         }
         lastMove = (direction, now, count)
-        guard model.scrubbing || count >= 3, canScrub else { return false }
-        model.startScrub(direction)
-        moveHoldEnd?.cancel()
-        moveHoldEnd = Task {
-            try? await Task.sleep(for: .milliseconds(450))
-            guard !Task.isCancelled, !pressHeld else { return }
-            model.endScrub()
-            lastMove = nil
-            wake()
-        }
+        guard count >= 3, canScrub else { return false }
+        lastMove = nil
+        model.stepScrub(direction)
+        // The timeline shows what the scrub picks, which waits there for Select.
+        if !shown { reveal(.bar) }
         return true
     }
 
@@ -315,7 +331,6 @@ private struct PlayerChrome: View {
                 begin: { direction in
                     guard canScrub else { return false }
                     pressHeld = true
-                    moveHoldEnd?.cancel()
                     model.startScrub(direction)
                     reveal(.bar)
                     return true
@@ -333,11 +348,26 @@ private struct PlayerChrome: View {
                 presses: [.select],
                 begin: { _ in
                     guard !shown, panel == nil, !model.isLive, !model.paused, model.failure == nil else { return false }
-                    heldSelect = true
                     model.hold(prefs.holdRate)
                     return true
                 },
-                end: { model.hold(nil) }
+                end: { model.hold(nil) },
+                // One click of Select plays or pauses, as Apple's player does: on the video, where it
+                // also shows the controls on the timeline, and on the timeline. Caught here, by the
+                // press itself, rather than by tap gestures, which can miss a click.
+                tap: { _ in
+                    guard panel == nil else { return }
+                    if !shown, focus == .surface || focus == nil {
+                        input()
+                        model.togglePause()
+                        reveal(model.isLive ? .play : .bar)
+                    } else if shown, focus == .bar {
+                        if model.pending { return goToPicked() }
+                        input()
+                        model.togglePause()
+                        wake()
+                    }
+                }
             )
             .frame(width: 0, height: 0)
 
@@ -364,28 +394,27 @@ private struct PlayerChrome: View {
             )
             .frame(width: 0, height: 0)
 
-            // Takes the remote while the controls are hidden.
-            Color.clear
-                .contentShape(Rectangle())
-                .focusable(!shown && panel == nil)
+            // Takes the remote while the controls are hidden. Its Select is caught below with the
+            // timeline's, by the press watcher, which a tap gesture on a focusable view could miss.
+            Button {} label: {
+                Color.clear.contentShape(Rectangle())
+            }
+                .buttonStyle(SurfaceStyle())
+                .disabled(shown || panel != nil)
                 .focused($focus, equals: .surface)
                 .onMoveCommand { direction in
                     input()
                     switch direction {
                     // Live, there's nothing to skip through: a press only shows the controls.
                     case .left where model.isLive, .right where model.isLive: reveal(.play)
-                    case .left: if !moved(-1) { model.skip(-step) }; if prefs.showOnPauseAndSkip { reveal(.bar) }
-                    case .right: if !moved(1) { model.skip(step) }; if prefs.showOnPauseAndSkip { reveal(.bar) }
+                    // The controls stay hidden, as the web app now leaves them: a brief icon says what happened.
+                    case .left: if !moved(-1) { model.skip(-step); flash(Self.skipSymbol(back: true, seconds: Int(step))) }
+                    case .right: if !moved(1) { model.skip(step); flash(Self.skipSymbol(back: false, seconds: Int(step))) }
                     // On a channel, up and down change channel, as a TV's remote does.
                     case .up where model.request.item.isChannel: changeChannel(-1)
                     case .down where model.request.item.isChannel: changeChannel(1)
-                    default: reveal(.play)
+                    default: reveal(model.isLive ? .play : .bar)
                     }
-                }
-                .onTapGesture {
-                    if heldSelect { heldSelect = false; return }
-                    input()
-                    reveal(.play)
                 }
 
             if let rate = model.heldRate {
@@ -395,18 +424,24 @@ private struct PlayerChrome: View {
                     .padding(.horizontal, Theme.px(18))
                     .padding(.vertical, Theme.px(10))
                     .background(Capsule().fill(.black.opacity(0.6)))
+                    .css("player-held-speed")
                     .frame(maxHeight: .infinity, alignment: .top)
                     .padding(.top, Theme.px(48))
             }
             if model.party != nil { PartyToasts() }
             if stats {
                 StatsOverlay(engine: model.engine)
+                    .css("player-stats")
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .padding(Theme.px(48))
                     .allowsHitTesting(false)
             }
 
-            if model.waiting && model.failure == nil {
+            // Until the first picture, the title's splash; after it, a spinner while it waits.
+            if !model.started && model.failure == nil {
+                LoadingSplash(item: model.request.item)
+                    .transition(.opacity)
+            } else if model.waiting && model.failure == nil {
                 ProgressView().scaleEffect(1.6)
             }
             if let failure = model.failure { failureCard(failure) }
@@ -417,6 +452,8 @@ private struct PlayerChrome: View {
                     Spacer()
                     bottomBar
                 }
+                .css("player-controls", ["data-visible": "", "data-paused": cssFlag(model.paused),
+                                         "data-waiting": cssFlag(model.waiting)])
                 .transition(.opacity)
             }
 
@@ -432,6 +469,17 @@ private struct PlayerChrome: View {
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
 
+            if let glance, !shown, panel == nil {
+                Image(systemName: glance)
+                    .font(.system(size: Theme.px(40), weight: .semibold))
+                    .frame(width: Theme.px(96), height: Theme.px(96))
+                    .background(Circle().fill(.black.opacity(0.55)))
+                    .css(glance.contains("ward") ? "seek-flash" : "play-flash")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                    .allowsHitTesting(false)
+            }
+
             if panel == nil && model.failure == nil {
                 VStack(alignment: .trailing, spacing: Theme.px(12)) {
                     if let notice {
@@ -440,6 +488,7 @@ private struct PlayerChrome: View {
                             .padding(.horizontal, Theme.px(14))
                             .padding(.vertical, Theme.px(8))
                             .background(Capsule().fill(.black.opacity(0.7)))
+                            .css("player-notice")
                             .transition(.opacity)
                     }
                     if askingStill {
@@ -452,6 +501,7 @@ private struct PlayerChrome: View {
                         }
                         .buttonStyle(SkipStyle())
                         .focused($focus, equals: .skip)
+                        .css("skip-segment", ["data-type": offer.type], focused: focus == .skip)
                         .transition(.opacity)
                     }
                 }
@@ -465,11 +515,17 @@ private struct PlayerChrome: View {
         .font(Theme.font(Theme.base))
         .foregroundStyle(.white)
         .animation(.easeOut(duration: 0.2), value: shown)
+        .animation(.easeOut(duration: 0.4), value: model.started)
         .animation(.easeOut(duration: 0.2), value: panel)
-        .onPlayPauseCommand { input(); model.togglePause(); wake() }
+        .onPlayPauseCommand {
+            if model.pending { return goToPicked() }
+            input(); model.togglePause(); wake()
+        }
         .onExitCommand {
             if askingStill { close() }
             else if panel != nil { closePanel() }
+            // A place picked on the timeline is left, and the video stays where it is.
+            else if model.pending { model.cancelPending(); wake() }
             else if upNextShown && (focus == .next || !shown) {
                 upNextDismissed = true
                 focus = shown ? .play : .surface
@@ -480,7 +536,7 @@ private struct PlayerChrome: View {
             else if shown && model.failure == nil { hide() }
             else { close() }
         }
-        .onAppear { focus = .play; wake() }
+        .onAppear { focus = model.isLive ? .play : .bar; wake() }
         // Another device's remote: the player takes what plays here, the pages the rest.
         .onAppear { ServerEvents.shared.playerHandler = remote; Ambient.shared.hold(true) }
         .onDisappear { ServerEvents.shared.playerHandler = nil; Ambient.shared.hold(false) }
@@ -527,7 +583,13 @@ private struct PlayerChrome: View {
             playOn(auto: true)
         }
         .onChange(of: model.paused) { _, paused in
-            if paused { if prefs.showOnPauseAndSkip || shown { reveal(nil) } } else { wake() }
+            // Played from elsewhere (the group, another remote): a picked place is let go.
+            if !paused && model.pending { model.cancelPending() }
+            if shown {
+                if paused { reveal(nil) } else { wake() }
+            } else {
+                flash(paused ? "pause.fill" : "play.fill")
+            }
         }
     }
 
@@ -536,18 +598,22 @@ private struct PlayerChrome: View {
     private var topBar: some View {
         HStack(spacing: Theme.px(16)) {
             Image(systemName: "arrow.left").font(.system(size: Theme.px(20), weight: .medium))
+                .css("player-button", ["data-name": "exit"])
             VStack(alignment: .leading, spacing: Theme.px(2)) {
                 Text(model.request.item.isEpisode ? (model.request.item.seriesName ?? "") : (model.request.item.name ?? ""))
+                    .cssNamed("name")
                     .font(Theme.font(17, .semibold))
                     .lineLimit(1)
                 if model.request.item.isChannel, let programme = model.request.item.currentProgram?.name {
                     Text(programme)
+                        .cssNamed("detail")
                         .font(Theme.font(Theme.sm))
                         .foregroundStyle(Theme.gray300)
                         .lineLimit(1)
                 }
                 if model.request.item.isEpisode {
                     Text(model.request.item.displayTitle)
+                        .cssNamed("detail")
                         .font(Theme.font(Theme.sm))
                         .foregroundStyle(Theme.gray300)
                         .lineLimit(1)
@@ -555,6 +621,7 @@ private struct PlayerChrome: View {
                 // The pause screen: what it's about, while it waits.
                 if model.paused && !model.isLive, let overview = model.overview, !overview.isEmpty {
                     Text(overview)
+                        .css("pause-overview")
                         .font(Theme.font(Theme.base))
                         .foregroundStyle(Theme.gray200)
                         .lineLimit(4)
@@ -563,15 +630,27 @@ private struct PlayerChrome: View {
                         .transition(.opacity)
                 }
             }
+            .css("player-title")
             Spacer()
-            if prefs.showClock {
-                // The time of day, as the web app's player shows it.
-                TimelineView(.everyMinute) { context in
-                    Text(prefs.time(context.date))
-                        .font(Theme.font(17, .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(Theme.gray200)
+            // The time of day, as the web app's player shows it, with when the title ends beneath it.
+            TimelineView(.periodic(from: .now, by: 30)) { context in
+                VStack(alignment: .trailing, spacing: Theme.px(4)) {
+                    if prefs.showClock {
+                        Text(prefs.time(context.date))
+                            .css("player-clock")
+                            .font(Theme.font(17, .medium))
+                            .foregroundStyle(Theme.gray200)
+                    }
+                    if !model.isLive, model.duration > 0 {
+                        let left = max(model.duration - model.position, 0) / max(model.speed, 0.1)
+                        Text(L("Ends at %@", prefs.time(context.date.addingTimeInterval(left))))
+                            .css("player-time")
+                            .font(Theme.font(Theme.sm))
+                            .foregroundStyle(Theme.gray400)
+                    }
                 }
+                .monospacedDigit()
+                .css("player-top-end")
             }
         }
         .padding(.horizontal, Theme.px(32))
@@ -580,6 +659,7 @@ private struct PlayerChrome: View {
         .background(
             LinearGradient(colors: [.black.opacity(0.85), .clear], startPoint: .top, endPoint: .bottom)
         )
+        .css("player-top-bar")
     }
 
     // MARK: Bottom
@@ -588,24 +668,26 @@ private struct PlayerChrome: View {
         VStack(spacing: Theme.px(14)) {
             if model.isLive {
                 // A live source has no timeline to move along.
-                Capsule().fill(Theme.brand500).frame(height: Theme.px(4))
+                Capsule().fill(Theme.brand500).frame(height: Theme.px(4)).css("player-live")
             } else {
-            ProgressTrack(model: model, focused: focus == .bar)
+            TimelineBar(model: model, focused: focus == .bar, timeLeft: prefs.showTimeLeft, clock: clock)
+                .css("seek-bar", focused: focus == .bar)
+                // Its preview rises over the video, drawn above the row beneath.
+                .zIndex(1)
                 .focusable(shown && panel == nil)
                 .focused($focus, equals: .bar)
                 .onMoveCommand { direction in
                     input()
                     switch direction {
-                    case .left: if !moved(-1) { model.skip(-step) }
-                    case .right: if !moved(1) { model.skip(step) }
+                    // Paused, a click moves a place to go to, which Select goes to, as Apple's
+                    // player does; playing, it skips.
+                    case .left: if !moved(-1) { model.paused ? model.movePending(-step) : model.skip(-step) }
+                    case .right: if !moved(1) { model.paused ? model.movePending(step) : model.skip(step) }
                     case .down: if !swiping { focus = .play }
                     default: break
                     }
                     wake()
                 }
-                .onTapGesture { model.togglePause(); wake() }
-                // Floats over the bar, so the controls stay where they are while it shows.
-                .overlay(alignment: .bottomLeading) { scrubPreview }
             }
             HStack(spacing: Theme.px(8)) {
                 Button { model.togglePause(); wake() } label: {
@@ -613,59 +695,59 @@ private struct PlayerChrome: View {
                 }
                 .buttonStyle(BigPlayStyle())
                 .focused($focus, equals: .play)
+                .css("player-button", ["data-name": "play"], focused: focus == .play)
                 if model.isLive {
                     Text(L("LIVE"))
                         .font(Theme.font(Theme.sm, .bold))
                         .padding(.horizontal, Theme.px(10))
                         .padding(.vertical, Theme.px(4))
                         .background(Capsule().fill(Color.red.opacity(0.85)))
+                        .css("live-pill")
                         .padding(.leading, Theme.px(12))
                 } else {
                     Button { model.skip(-step); wake() } label: { Image(systemName: "gobackward.\(prefs.seekStep)") }
                         .buttonStyle(ControlIconStyle())
                         .focused($focus, equals: .back)
+                        .css("player-button", ["data-name": "back"], focused: focus == .back)
                     Button { model.skip(step); wake() } label: { Image(systemName: "goforward.\(prefs.seekStep)") }
                         .buttonStyle(ControlIconStyle())
                         .focused($focus, equals: .forward)
-                    HStack(spacing: 0) {
-                        let at = model.scrubTarget ?? model.position
-                        Text(clock(at))
-                        // The time left, or the whole length, as the setting asks.
-                        Text(prefs.showTimeLeft ? " / -" + clock(max(model.duration - at, 0)) : " / " + clock(model.duration))
-                            .foregroundStyle(Theme.gray400)
-                    }
-                    .font(Theme.font(17, .medium))
-                    .monospacedDigit()
-                    .padding(.leading, Theme.px(12))
+                        .css("player-button", ["data-name": "forward"], focused: focus == .forward)
                 }
                 Spacer()
                 if model.request.item.isEpisode {
                     Button { open(.episodes) } label: { Image(systemName: "list.and.film") }
                         .buttonStyle(ControlIconStyle())
                         .focused($focus, equals: .episodes)
+                        .css("player-button", ["data-name": "episodes"], focused: focus == .episodes)
                 }
                 // Audio and subtitles each have their own button, so a long subtitle list doesn't
                 // bury the audio tracks.
                 Button { open(.audio) } label: { Image(systemName: "speaker.wave.2") }
                     .buttonStyle(ControlIconStyle())
                     .focused($focus, equals: .audio)
+                    .css("player-button", ["data-name": "audio"], focused: focus == .audio)
                 Button { open(.tracks) } label: { Image(systemName: "captions.bubble") }
                     .buttonStyle(ControlIconStyle())
                     .focused($focus, equals: .tracks)
+                    .css("player-button", ["data-name": "subtitles"], focused: focus == .tracks)
                 if !model.isLive {
                     Button { open(.sync) } label: { Image(systemName: "timer") }
                         .buttonStyle(ControlIconStyle())
                         .focused($focus, equals: .sync)
+                        .css("player-button", ["data-name": "sync"], focused: focus == .sync)
                 }
                 if !model.chapters.isEmpty {
                     Button { open(.chapters) } label: { Image(systemName: "list.bullet") }
                         .buttonStyle(ControlIconStyle())
                         .focused($focus, equals: .chapters)
+                        .css("player-button", ["data-name": "chapters"], focused: focus == .chapters)
                 }
                 if !model.isLive {
                     Button { open(.speed) } label: { Image(systemName: "gauge.with.dots.needle.50percent") }
                         .buttonStyle(ControlIconStyle())
                         .focused($focus, equals: .speed)
+                        .css("player-button", ["data-name": "speed"], focused: focus == .speed)
                 }
                 Button {
                     let all = PlayerModel.Fit.allCases
@@ -678,15 +760,18 @@ private struct PlayerChrome: View {
                 }
                 .buttonStyle(ControlIconStyle())
                 .focused($focus, equals: .fit)
+                .css("player-button", ["data-name": "fit"], focused: focus == .fit)
                 Button { stats.toggle() } label: { Image(systemName: stats ? "chart.bar.fill" : "chart.bar") }
                     .buttonStyle(ControlIconStyle())
                     .focused($focus, equals: .stats)
+                    .css("player-button", ["data-name": "statistics"], focused: focus == .stats)
                 if TVPictureInPicture.available(model.engine) {
                     Button {
                         TVPictureInPicture.shared.start(model) { leave() }
                     } label: { Image(systemName: "pip.enter") }
                         .buttonStyle(ControlIconStyle())
                         .focused($focus, equals: .pip)
+                        .css("player-button", ["data-name": "pip"], focused: focus == .pip)
                 }
             }
             // While a panel is open the focus belongs to it: buttons left focusable here held it,
@@ -707,51 +792,7 @@ private struct PlayerChrome: View {
         .background(
             LinearGradient(colors: [.black.opacity(0.9), .black.opacity(0.5), .clear], startPoint: .bottom, endPoint: .top)
         )
-    }
-
-    private static let previewWidth = Theme.px(240)
-    private static let previewHeight = Theme.px(210)
-
-    /// While scrubbing: a frame from where it would land, its time, and the speed, over that point of
-    /// the bar. The frame comes in as the engine makes it; until then the time and speed show alone.
-    @ViewBuilder private var scrubPreview: some View {
-        if let target = model.scrubTarget {
-            GeometryReader { geometry in
-                let width = geometry.size.width
-                let at = model.duration > 0 ? CGFloat(min(max(target / model.duration, 0), 1)) * width : 0
-                let x = min(max(at - Self.previewWidth / 2, 0), max(width - Self.previewWidth, 0))
-                VStack(spacing: Theme.px(6)) {
-                    if let image = model.preview {
-                        Image(decorative: image, scale: 1)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .frame(width: Self.previewWidth, height: Self.previewWidth * 9 / 16)
-                            .background(Color.black)
-                            .clipShape(RoundedRectangle(cornerRadius: Theme.px(8), style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: Theme.px(8), style: .continuous)
-                                .stroke(.white.opacity(0.6), lineWidth: Theme.px(1.5)))
-                    }
-                    HStack(spacing: Theme.px(8)) {
-                        Text(clock(target)).monospacedDigit()
-                        if model.scrubSpeed != 0 {
-                            HStack(spacing: Theme.px(4)) {
-                                Image(systemName: model.scrubSpeed > 0 ? "forward.fill" : "backward.fill")
-                                Text(verbatim: "\(abs(model.scrubSpeed))×").monospacedDigit()
-                            }
-                            .foregroundStyle(Theme.gray200)
-                        }
-                    }
-                    .font(Theme.font(Theme.base, .semibold))
-                    .padding(.horizontal, Theme.px(12))
-                    .padding(.vertical, Theme.px(5))
-                    .background(Capsule().fill(.black.opacity(0.7)))
-                }
-                .frame(width: Self.previewWidth, height: Self.previewHeight, alignment: .bottom)
-                .offset(x: x, y: -Self.previewHeight - Theme.px(8))
-            }
-            .allowsHitTesting(false)
-            .transition(.opacity)
-        }
+        .css("player-bottom-bar")
     }
 
     private func failureCard(_ failure: String) -> some View {
@@ -763,10 +804,19 @@ private struct PlayerChrome: View {
         .padding(Theme.px(32))
         .frame(maxWidth: Theme.px(560))
         .background(RoundedRectangle(cornerRadius: Theme.px(16)).fill(Color(white: 17 / 255).opacity(0.95)))
+        .css("player-error")
     }
 
     /// The seek step the settings choose, in seconds.
     private var step: Double { Double(prefs.seekStep) }
+
+    /// Goes to the place picked on the timeline and plays from there.
+    private func goToPicked() {
+        input()
+        model.commitPending()
+        if model.paused { model.togglePause() }
+        wake()
+    }
 
     // MARK: Skipping and the next episode
 
@@ -836,6 +886,22 @@ private struct PlayerChrome: View {
         offer = nil
         model.seek(to: segment.end)
         wake()
+    }
+
+    /// Shows `symbol` for a moment over the video.
+    private func flash(_ symbol: String) {
+        withAnimation(.easeOut(duration: 0.15)) { glance = symbol }
+        glanceTask?.cancel()
+        glanceTask = Task {
+            try? await Task.sleep(for: .milliseconds(700))
+            if !Task.isCancelled { withAnimation(.easeOut(duration: 0.25)) { glance = nil } }
+        }
+    }
+
+    /// The back or forward symbol for a skip, with its seconds where the symbol has them.
+    static func skipSymbol(back: Bool, seconds: Int) -> String {
+        let name = back ? "gobackward" : "goforward"
+        return [5, 10, 15, 30, 45, 60, 75, 90].contains(seconds) ? "\(name).\(seconds)" : name
     }
 
     private func show(_ text: String) {
@@ -909,7 +975,7 @@ private struct PlayerChrome: View {
             if let client = session.client {
                 RemoteImage(url: client.still(next, height: 180))
                     .frame(width: Theme.px(144), height: Theme.px(81))
-                    .clipShape(RoundedRectangle(cornerRadius: Theme.px(8), style: .continuous))
+                    .css("next-episode-image", clip: Theme.px(8))
             }
             VStack(alignment: .leading, spacing: Theme.px(6)) {
                 Text(model.request.queue.isEmpty ? L("Next episode") : L("Up next")).font(Theme.font(Theme.xs, .medium)).foregroundStyle(Theme.gray400)
@@ -921,12 +987,14 @@ private struct PlayerChrome: View {
                 }
                 .buttonStyle(SoftPillStyle(selected: true))
                 .focused($focus, equals: .next)
+                .css("next-episode-action", ["data-name": "play"], focused: focus == .next)
             }
         }
         .padding(Theme.px(14))
         .frame(maxWidth: Theme.px(440), alignment: .leading)
         .background(RoundedRectangle(cornerRadius: Theme.px(14), style: .continuous).fill(Color(white: 17 / 255).opacity(0.95)))
         .overlay(RoundedRectangle(cornerRadius: Theme.px(14), style: .continuous).stroke(.white.opacity(0.1), lineWidth: Theme.px(1)))
+        .css("next-episode-card")
         .transition(.opacity)
     }
 
@@ -940,14 +1008,17 @@ private struct PlayerChrome: View {
                 }
                 .buttonStyle(SoftPillStyle(selected: true))
                 .focused($focus, equals: .keepWatching)
+                .css("still-watching-action", ["data-name": "continue"], focused: focus == .keepWatching)
                 Button(L("Stop")) { close() }
                     .buttonStyle(SoftPillStyle())
                     .focused($focus, equals: .stop)
+                    .css("still-watching-action", ["data-name": "back"], focused: focus == .stop)
             }
         }
         .padding(Theme.px(18))
         .background(RoundedRectangle(cornerRadius: Theme.px(14), style: .continuous).fill(Color(white: 17 / 255).opacity(0.95)))
         .overlay(RoundedRectangle(cornerRadius: Theme.px(14), style: .continuous).stroke(.white.opacity(0.1), lineWidth: Theme.px(1)))
+        .css("still-watching")
         .transition(.opacity)
     }
 
@@ -964,6 +1035,9 @@ private struct PlayerChrome: View {
         hideTask?.cancel()
         shown = false
         focus = .surface
+        // The surface only takes focus once it is focusable, a pass after the controls go; set
+        // then too, or the next click only finds it and a second one acts.
+        DispatchQueue.main.async { if !shown, panel == nil { focus = .surface } }
     }
 
     /// Hides the controls a few seconds after the last press, while the video plays.
@@ -1007,42 +1081,117 @@ private struct PlayerChrome: View {
     }
 }
 
-/// The bar across the bottom: played in the accent, held ahead lighter, gaps at chapter starts.
-private struct ProgressTrack: View {
+/// The timeline, as Apple's player and Plex's draw theirs: the purple bar, the time in a bubble that
+/// follows the playhead with, while scrubbing, a frame from there; the
+/// time played under its start and the time left under its end. While a place picked when paused
+/// waits, a mark stays where the video is.
+private struct TimelineBar: View {
     @ObservedObject var model: PlayerModel
     let focused: Bool
+    let timeLeft: Bool
+    let clock: (Double) -> String
+
+    private static let barRoom = Theme.px(20)
+    private static let previewWidth = Theme.px(280)
 
     var body: some View {
-        GeometryReader { geometry in
-            let width = geometry.size.width
-            let share = { (seconds: Double) -> CGFloat in
-                model.duration > 0 ? CGFloat(min(max(seconds / model.duration, 0), 1)) * width : 0
-            }
-            ZStack(alignment: .leading) {
-                Capsule().fill(.white.opacity(0.2))
-                Capsule().fill(.white.opacity(0.35)).frame(width: share(model.buffered))
-                Capsule().fill(Theme.ring).frame(width: share(model.scrubTarget ?? model.position))
-                ForEach(model.chapters.dropFirst(), id: \.id) { chapter in
-                    Rectangle()
-                        .fill(Color.black)
-                        .frame(width: Theme.px(3))
-                        .offset(x: share(chapter.start) - Theme.px(1.5))
+        let at = model.scrubTarget ?? model.position
+        let active = focused || model.scrubTarget != nil
+        VStack(spacing: Theme.px(8)) {
+            GeometryReader { geometry in
+                let width = geometry.size.width
+                let x = { (seconds: Double) -> CGFloat in
+                    model.duration > 0 ? CGFloat(min(max(seconds / model.duration, 0), 1)) * width : 0
                 }
-                Circle()
-                    .fill(.white)
-                    .frame(width: Theme.px(14), height: Theme.px(14))
-                    .offset(x: share(model.scrubTarget ?? model.position) - Theme.px(7))
-                    .opacity(focused || model.scrubTarget != nil ? 1 : 0)
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.white.opacity(0.22)).css("seek-bar-track")
+                    Capsule().fill(.white.opacity(0.4)).frame(width: x(model.buffered)).css("seek-bar-buffered")
+                    Capsule().fill(Theme.ring).frame(width: x(at)).css("seek-bar-progress")
+                    ForEach(model.chapters.dropFirst(), id: \.id) { chapter in
+                        Rectangle()
+                            .fill(Color.black.opacity(0.6))
+                            .frame(width: Theme.px(2))
+                            .offset(x: x(chapter.start) - Theme.px(1))
+                    }
+                }
+                .frame(height: active ? Theme.px(10) : Theme.px(6))
+                .clipShape(Capsule())
+                .overlay(alignment: .leading) {
+                    // Where the video is, while the place picked waits for Select.
+                    if model.pending {
+                        Capsule().fill(.white)
+                            .frame(width: Theme.px(3), height: Theme.px(20))
+                            .shadow(color: .black.opacity(0.5), radius: Theme.px(2))
+                            .offset(x: x(model.position) - Theme.px(1.5))
+                    }
+                }
+                .frame(maxHeight: .infinity)
+                .overlay(alignment: .bottomLeading) {
+                    // Above the bar, never over the controls beneath it.
+                    if active {
+                        bubble(at: at)
+                            .css("seek-bar-tooltip")
+                            .frame(width: Self.previewWidth)
+                            .offset(x: min(max(x(at) - Self.previewWidth / 2, 0), max(width - Self.previewWidth, 0)),
+                                    y: -(Self.barRoom + Theme.px(6)))
+                            .transition(.opacity)
+                    }
+                }
             }
-            .frame(height: focused ? Theme.px(8) : Theme.px(4))
-            .frame(maxHeight: .infinity)
+            .frame(height: Self.barRoom)
+            HStack {
+                Text(clock(at))
+                Spacer()
+                // The time left, or the whole length, as the setting asks.
+                Text(verbatim: timeLeft ? "-" + clock(max(model.duration - at, 0)) : clock(model.duration))
+            }
+            .font(Theme.font(Theme.sm, .medium))
+            .foregroundStyle(Theme.gray300)
+            .monospacedDigit()
         }
-        .frame(height: Theme.px(16))
-        .animation(.easeOut(duration: 0.15), value: focused)
+        .animation(.easeOut(duration: 0.15), value: active)
+    }
+
+    /// The time at the playhead, and a frame from there while scrubbing.
+    private func bubble(at seconds: Double) -> some View {
+        VStack(spacing: Theme.px(6)) {
+            if model.scrubTarget != nil, let image = model.preview {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: Self.previewWidth, height: Self.previewWidth * 9 / 16)
+                    .background(Color.black)
+                    .css("seek-bar-thumbnail", clip: Theme.px(10))
+                    .overlay(RoundedRectangle(cornerRadius: Theme.px(10), style: .continuous)
+                        .stroke(.white.opacity(0.6), lineWidth: Theme.px(1.5)))
+            }
+            VStack(spacing: Theme.px(2)) {
+                HStack(spacing: Theme.px(8)) {
+                    Text(clock(seconds)).monospacedDigit()
+                    if model.scrubSpeed != 0 {
+                        HStack(spacing: Theme.px(4)) {
+                            Image(systemName: model.scrubSpeed > 0 ? "forward.fill" : "backward.fill")
+                            Text(verbatim: "\(abs(model.scrubSpeed))×").monospacedDigit()
+                        }
+                        .foregroundStyle(Theme.gray200)
+                    }
+                }
+                .font(Theme.font(Theme.base, .semibold))
+            }
+            .padding(.horizontal, Theme.px(12))
+            .padding(.vertical, Theme.px(5))
+            .background(RoundedRectangle(cornerRadius: Theme.px(10), style: .continuous).fill(.black.opacity(0.7)))
+        }
+        .allowsHitTesting(false)
     }
 }
 
 /// The skip button over the video: white on dark, filling white with focus.
+/// Draws nothing for being focused or pressed: the video is the whole surface.
+private struct SurfaceStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { configuration.label }
+}
+
 private struct SkipStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         Focused { focused in
@@ -1114,6 +1263,9 @@ private struct PlayerPanelView: View {
     @EnvironmentObject private var prefs: Preferences
     /// Subtitles in other languages, which List only my languages keeps under More languages.
     @State private var allLanguages = false
+    /// Where focus lands as the panel opens: the row that's on. Pressing the button that opens it
+    /// leaves focus in the bar, from where a press right reaches the bar's next button instead.
+    @FocusState private var landing: Bool
 
     /// The subtitles listed: with List only my languages, those in the user's languages, without a
     /// language, and the one on; the rest wait under More languages.
@@ -1127,6 +1279,18 @@ private struct PlayerPanelView: View {
     }
 
     private static let speeds: [Double] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
+
+    /// The panel as the web app names it: a menu, a page of one, or the episodes' or chapters' dialog.
+    private var cssPanel: (ui: String, name: String) {
+        switch panel {
+        case .tracks: return ("player-menu", "subtitles")
+        case .audio: return ("player-menu", "audio")
+        case .speed: return ("player-menu", "speed")
+        case .sync: return ("player-menu-page", "timing")
+        case .chapters: return ("dialog", "chapters")
+        case .episodes: return ("dialog", "episodes")
+        }
+    }
 
     var body: some View {
         ScrollView {
@@ -1159,11 +1323,14 @@ private struct PlayerPanelView: View {
                     }
                 case .chapters:
                     group(L("Chapters")) {
+                        // The chapter playing takes focus as the panel opens.
+                        let playing = model.chapters.last { $0.start <= model.position }?.id ?? model.chapters.first?.id
                         ForEach(model.chapters, id: \.id) { chapter in
                             ChapterRow(model: model, chapter: chapter, time: clock(chapter.start)) {
                                 model.seek(to: chapter.start)
                                 done()
                             }
+                            .modifier(LandsFocus(on: chapter.id == playing, landing: $landing))
                         }
                     }
                 case .speed:
@@ -1176,7 +1343,7 @@ private struct PlayerPanelView: View {
                     }
                 case .sync:
                     group(L("Subtitles")) {
-                        stepper(model.subtitleDelay, step: 0.1) { model.setSubtitleDelay($0) }
+                        stepper(model.subtitleDelay, step: 0.1, lands: true) { model.setSubtitleDelay($0) }
                     }
                     group(L("Audio")) {
                         stepper(model.audioDelay, step: 0.05) { model.setAudioDelay($0) }
@@ -1202,9 +1369,19 @@ private struct PlayerPanelView: View {
         .frame(width: Theme.px(400))
         .frame(maxHeight: .infinity)
         .background(Color(white: 11 / 255).opacity(0.95))
+        .css(cssPanel.ui, ["data-name": cssPanel.name])
         .focusSection()
         .onExitCommand(perform: done)
-        .task(id: panel) { if panel == .episodes { await loadEpisodes() } }
+        .task(id: panel) {
+            // Once the rows are laid out, focus moves onto the one that's on.
+            try? await Task.sleep(for: .milliseconds(60))
+            landing = true
+            if panel == .episodes {
+                await loadEpisodes()
+                try? await Task.sleep(for: .milliseconds(60))
+                landing = true
+            }
+        }
     }
 
     /// The season playing, as its show lists it.
@@ -1217,10 +1394,11 @@ private struct PlayerPanelView: View {
     }
 
     /// Earlier, the value, later, and back to zero.
-    private func stepper(_ value: Double, step: Double, set: @escaping (Double) -> Void) -> some View {
+    private func stepper(_ value: Double, step: Double, lands: Bool = false, set: @escaping (Double) -> Void) -> some View {
         HStack(spacing: Theme.px(8)) {
             Button { set(value - step) } label: { Image(systemName: "minus") }
                 .buttonStyle(ControlIconStyle())
+                .modifier(LandsFocus(on: lands, landing: $landing))
             Text(value == 0 ? L("In sync") : String(format: "%+.2f s", value))
                 .font(Theme.font(Theme.base, .semibold))
                 .monospacedDigit()
@@ -1246,15 +1424,24 @@ private struct PlayerPanelView: View {
     }
 
     private func row(_ text: String, detail: String? = nil, on: Bool, action: @escaping () -> Void) -> some View {
+        rowButton(text, detail: detail, on: on, action: action)
+            .modifier(LandsFocus(on: on, landing: $landing))
+    }
+
+    private func rowButton(_ text: String, detail: String? = nil, on: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: Theme.px(10)) {
                 Image(systemName: "checkmark")
                     .font(.system(size: Theme.px(13), weight: .semibold))
                     .opacity(on ? 1 : 0)
-                Text(text).font(Theme.font(15)).lineLimit(1)
+                if panel == .episodes {
+                    Text(text).css("episode-title").font(Theme.font(15)).lineLimit(1)
+                } else {
+                    Text(text).font(Theme.font(15)).lineLimit(1)
+                }
                 Spacer(minLength: Theme.px(8))
                 if let detail {
-                    Text(detail).font(Theme.font(Theme.xs)).foregroundStyle(Theme.gray400).monospacedDigit()
+                    Text(detail).cssNamed("detail").font(Theme.font(Theme.xs)).foregroundStyle(Theme.gray400).monospacedDigit()
                 }
             }
             .padding(.horizontal, Theme.px(12))
@@ -1262,6 +1449,8 @@ private struct PlayerPanelView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .buttonStyle(PanelRowStyle())
+        .css(panel == .episodes ? "player-episode" : "player-menu-item",
+             [panel == .episodes ? "data-current" : "data-selected": cssFlag(on)])
     }
 
     /// What tells audio tracks apart besides their language: the format, channels, Atmos or DTS:X,
@@ -1325,6 +1514,16 @@ private struct PanelRowStyle: ButtonStyle {
 }
 
 /// A chapter with its picture: the server's, else a frame or trickplay thumbnail the model makes.
+/// The panel row that's on takes focus as the panel opens.
+private struct LandsFocus: ViewModifier {
+    let on: Bool
+    var landing: FocusState<Bool>.Binding
+
+    func body(content: Content) -> some View {
+        if on { content.focused(landing) } else { content }
+    }
+}
+
 private struct ChapterRow: View {
     @ObservedObject var model: PlayerModel
     let chapter: PlayerChapter
@@ -1346,7 +1545,7 @@ private struct ChapterRow: View {
                     }
                 }
                 .frame(width: Theme.px(112), height: Theme.px(63))
-                .clipShape(RoundedRectangle(cornerRadius: Theme.px(6), style: .continuous))
+                .css("player-chapter-image", clip: Theme.px(6))
                 VStack(alignment: .leading, spacing: Theme.px(2)) {
                     Text(chapter.name.isEmpty ? L("Chapter %@", "\(chapter.id + 1)") : chapter.name)
                         .font(Theme.font(15)).lineLimit(2)
@@ -1358,6 +1557,7 @@ private struct ChapterRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .buttonStyle(PanelRowStyle())
+        .css("player-chapter", ["data-current": cssFlag(chapter.id == (model.chapters.last { $0.start <= model.position }?.id))])
         .task(id: chapter.id) {
             // A little in, past a chapter's opening black.
             if chapter.image == nil { picture = await model.picture(at: chapter.start + 2) }

@@ -11,6 +11,32 @@ enum Place: String, CaseIterable, Identifiable {
     /// What the start page setting offers, as the web app's (lib/start-page.ts).
     static let startPages: [Place] = [.home, .discover, .live, .favourites, .calendar, .activity]
 
+    /// The web app's name for the page, `[data-page]`.
+    var cssName: String {
+        switch self {
+        case .account, .settings: return "settings"
+        case .activity: return "history"
+        case .together: return "party"
+        default: return rawValue
+        }
+    }
+
+    /// The web app's name for its navigation item, `data-name`.
+    var navName: String {
+        switch self {
+        case .together: return "party"
+        default: return rawValue
+        }
+    }
+
+    /// The kind of page, for the background from artwork (the web app's `artPageOf`).
+    var artPage: String {
+        switch self {
+        case .home, .discover, .live, .search, .favourites: return "browse"
+        default: return "other"
+        }
+    }
+
     var name: String {
         switch self {
         case .account: return L("You")
@@ -50,6 +76,7 @@ enum Place: String, CaseIterable, Identifiable {
 struct MainView: View {
     @EnvironmentObject private var session: Session
     @EnvironmentObject private var prefs: Preferences
+    @EnvironmentObject private var wash: ArtWash
     /// Opens on the start page; Live TV falls back to Home on a server without it.
     @State private var place: Place = Place(rawValue: UserDefaults.standard.string(forKey: "app.startPage") ?? "") ?? .home
     /// The server's Live TV library, which only a server with channels lists.
@@ -58,6 +85,8 @@ struct MainView: View {
     @FocusState private var railFocus: Place?
     /// What a card's menu asked to play, from any page.
     @State private var choice: VersionChoice?
+    /// Screenshot mode only: the player's loading splash, for the title it would load.
+    @State private var demoSplash: Item?
     @Namespace private var railScope
     /// The whole screen, rail and page, which focus is re-picked within after a rail choice.
     @Namespace private var shellScope
@@ -70,6 +99,12 @@ struct MainView: View {
     @State private var exitHint: Task<Void, Never>?
 
     private var open: Bool { railFocus != nil }
+
+    /// What Custom CSS is read from, so it's read again when any of it changes.
+    private var styleKey: String {
+        [prefs.loaded ? "1" : "0", prefs.text("customCss", ""), prefs.text("cssItems", ""), prefs.text("serverCss", ""),
+         session.serverCss ?? "", session.community ?? "", prefs.tvNavigation, prefs.blurSpoilers ? "1" : "0"].joined(separator: "\u{1}")
+    }
 
     /// Where the shade stops being solid: past the open rail's widest name.
     private static let solidShade = Theme.px(12 + 232 + 32)
@@ -85,6 +120,8 @@ struct MainView: View {
 
             NavigationStack(path: path(place)) {
                 page(place)
+                    .cssPage(place.cssName)
+                    .artPage(place.artPage)
                     .routes()
                     .toolbar(.hidden, for: .navigationBar)
             }
@@ -113,8 +150,9 @@ struct MainView: View {
             // The rail's own column, which rows scrolled under it disappear beneath. Over the
             // artwork there's none, as in the web app: the icons sit on the art, and the page
             // fades out before reaching them instead (pageEdge).
-            if !top && !prefs.flag("artBackground", false) {
-                Theme.background
+            // On glass, a column of it in place of the colour, the art included.
+            if !top && (!artShown || prefs.glassSurface != "solid") {
+                GlassBackground(shape: Rectangle(), fill: Theme.background)
                     .frame(width: Theme.px(80))
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
@@ -154,9 +192,22 @@ struct MainView: View {
         .font(Theme.font(Theme.base))
         .foregroundStyle(.white)
         .animation(.easeOut(duration: 0.2), value: open)
+        .overlay { if let demoSplash { LoadingSplash(item: demoSplash) } }
         .playFlow($choice, restoresPictureInPicture: true) { NotificationCenter.default.post(name: .watchStateChanged, object: nil) }
         .task { await findLiveTV() }
+        // Back in the app: the server may have gained or lost channels, or answered nothing at launch.
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            Task { await findLiveTV() }
+        }
         .task { await session.readServerKind() }
+        // Custom CSS, as the synced settings and the server's info have it.
+        .task(id: styleKey) {
+            CustomStyles.shared.setRoot(navigation: prefs.tvNavigation, blurSpoilers: prefs.blurSpoilers,
+                                        glass: UserDefaults.standard.bool(forKey: GlassSetting.panelsKey)
+                                            ? UserDefaults.standard.string(forKey: GlassSetting.surfaceKey) ?? "frosted" : nil)
+            guard prefs.loaded else { return }
+            await CustomStyles.shared.update(prefs: prefs, serverCss: session.serverCss, community: session.community)
+        }
         // Signed out, or asked who's watching: other devices can't reach this one meanwhile.
         .onDisappear { ServerEvents.shared.stop() }
         .onReceive(NotificationCenter.default.publisher(for: DeepLink.opened)) { _ in
@@ -196,7 +247,7 @@ struct MainView: View {
     /// Over the artwork, the page fades out across the rail's edge, so rows scrolled left dissolve
     /// before the icons rather than passing under them; elsewhere the rail's column covers them.
     @ViewBuilder private var pageEdge: some View {
-        if prefs.flag("artBackground", false) && !top {
+        if artShown && !top {
             HStack(spacing: 0) {
                 Color.clear.frame(width: Theme.px(40))
                 LinearGradient(colors: [.clear, .black], startPoint: .start, endPoint: .end)
@@ -212,7 +263,7 @@ struct MainView: View {
     @ViewBuilder private func page(_ place: Place) -> some View {
         switch place {
         case .home: HomeView()
-        case .discover: LibrariesView()
+        case .discover: DiscoverView()
         case .live:
             if let liveView { LiveTVView(view: liveView) } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
         case .search: SearchView()
@@ -230,9 +281,20 @@ struct MainView: View {
     /// for Live TV on a server without.
     private func findLiveTV() async {
         guard let client = session.client, let userId = session.userId else { return }
-        let views: ItemsResult? = try? await client.get("/UserViews", ["userId": userId])
-        liveView = views?.items?.first { $0.collectionType == "livetv" }
-        if liveView == nil && place == .live { place = .home }
+        // A request that fails, as one can while a server starts up after an update, is tried again,
+        // rather than leaving Live TV out until the app is restarted.
+        for wait in [0, 2, 5, 15] {
+            if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+            guard !Task.isCancelled else { return }
+            do {
+                let views: ItemsResult = try await client.get("/UserViews", ["userId": userId])
+                liveView = views.items?.first { $0.collectionType == "livetv" }
+                if !liveShown && place == .live { place = .home }
+                return
+            } catch {
+                AppLog.warn("live", "libraries didn't load: \(error.localizedDescription)")
+            }
+        }
     }
 
     /// Screenshot mode only: opens the screen the launch asked for.
@@ -245,10 +307,16 @@ struct MainView: View {
             railFocus = .home
         case "settings":
             place = .settings
+        case "discover":
+            // The catalog Discover opens with: -demoItem names it.
+            if let id = DemoMode.itemId { UserDefaults.standard.set(id, forKey: "discover.catalog") }
+            place = .discover
         case "title", "movie":
             if let item { paths[.home] = { var path = NavigationPath(); path.append(Route.item(item)); return path }() }
         case "versions":
             if let item { choice = VersionChoice(item: item, startMs: item.resumeMs, mode: .list) }
+        case "loading":
+            demoSplash = item
         case "player":
             if let item { choice = VersionChoice(item: item, startMs: nil, mode: .straight) }
         default:
@@ -322,9 +390,16 @@ struct MainView: View {
     /// the places in a pill, with Settings and you at the end.
     private var top: Bool { prefs.tvNavigation == "top" }
 
+    /// The background from artwork is behind the page on screen.
+    private var artShown: Bool { prefs.artPages.contains(wash.page) && wash.item != nil }
+
+    /// Live TV in the navigation: on a server with it, unless its setting hides it.
+    private var liveShown: Bool { liveView != nil && prefs.liveTv != "off" }
+
     private var topTabs: some View {
         HStack(spacing: Theme.px(6)) {
             BrandLogo(height: Theme.px(22))
+                .css("brand-logo")
                 .frame(height: Theme.px(22))
             // The places centred between the logo and Settings and you: every place named where they
             // fit, else only the one you're on, the rest by their icons.
@@ -333,6 +408,7 @@ struct MainView: View {
                 places(named: true)
                 places(named: false)
             }
+            .css("top-tabs-pages")
             .layoutPriority(1)
             Spacer(minLength: Theme.px(12))
             tab(.settings)
@@ -357,15 +433,18 @@ struct MainView: View {
 
     private func places(named: Bool) -> some View {
         HStack(spacing: Theme.px(2)) {
-            ForEach(Place.main.filter { $0 != .live || liveView != nil }) { tab($0, named: named || $0 == place) }
+            ForEach(Place.main.filter { $0 != .live || liveShown }) { tab($0, named: named || $0 == place) }
         }
         .padding(Theme.px(4))
-        .background(Capsule().fill(Color(white: 17 / 255).opacity(0.85)))
+        .background(GlassBackground(shape: Capsule(), fill: Color(white: 17 / 255).opacity(0.85)))
         .fixedSize()
     }
 
     private func tab(_ item: Place, named: Bool = true) -> some View {
         Button {
+            // You opens Who's watching?, as the Android app's menu opens its user picker; Account
+            // stays in Settings.
+            if item == .account { session.ask(); return }
             if item == place { paths[item] = NavigationPath() }
             place = item
         } label: {
@@ -373,11 +452,13 @@ struct MainView: View {
         }
         .buttonStyle(RailButtonStyle())
         .focused($railFocus, equals: item)
+        .css("nav-item", ["data-name": item.navName, "aria-current": item == place ? "page" : nil], focused: railFocus == item)
     }
 
     private var rail: some View {
         VStack(alignment: .leading, spacing: Theme.px(4)) {
             BrandLogo(height: Theme.px(32))
+                .css("brand-logo")
                 .frame(width: Theme.px(24), height: Theme.px(32))
                 .padding(.horizontal, Theme.px(14))
                 .padding(.bottom, Theme.px(24))
@@ -385,10 +466,11 @@ struct MainView: View {
             Rectangle().fill(.white.opacity(0.1)).frame(height: Theme.px(1))
                 .padding(.horizontal, Theme.px(12))
                 .padding(.vertical, Theme.px(4))
-            ForEach(Place.main.filter { $0 != .live || liveView != nil }) { entry($0) }
+            ForEach(Place.main.filter { $0 != .live || liveShown }) { entry($0) }
             Spacer(minLength: 0)
             entry(.settings)
         }
+        .css("tv-rail")
         .padding(.horizontal, Theme.px(12))
         .padding(.vertical, Theme.px(32))
         // The rail keeps its icons' width when it opens: its names are drawn beside the buttons,
@@ -406,7 +488,8 @@ struct MainView: View {
     /// with "Prevent accidental exit" on only at a second press, as the Android TV app asks.
     private var exitAction: (() -> Void)? {
         guard paths[place]?.isEmpty ?? true else { return nil }
-        if place != .home { return { place = .home } }
+        // The page has its own first: Live TV goes back to its top before leaving.
+        if place != .home { return { if !PageBack.handle() { place = .home } } }
         // Left to the system, Back leaves the app.
         guard prefs.preventAccidentalExit, !exitArmed else { return nil }
         return {
@@ -423,6 +506,8 @@ struct MainView: View {
         // You and Settings open the same page; only the one chosen shows as current.
         let current = item == place
         return Button {
+            // You opens Who's watching?, as in the top tabs.
+            if item == .account { session.ask(); return }
             if item == place {
                 // Choosing the place you're on goes back to its first page.
                 paths[item] = NavigationPath()
@@ -430,11 +515,14 @@ struct MainView: View {
             place = item
             leaveRail()
         } label: {
-            RailEntry(item: item, current: current, open: open, avatar: avatarURL)
+            RailEntry(item: item, current: current && item != .account, open: open, avatar: avatarURL,
+                      // The signed-in user names their entry, as in the Android app's menu.
+                      name: item == .account ? session.userName : nil)
         }
         .buttonStyle(RailButtonStyle())
         .focused($railFocus, equals: item)
         .prefersDefaultFocus(current, in: railScope)
+        .css("nav-item", ["data-name": item.navName, "aria-current": current ? "page" : nil], focused: railFocus == item)
     }
 
     private var avatarURL: URL? {
@@ -456,6 +544,7 @@ private struct RailEntry: View {
     let current: Bool
     let open: Bool
     let avatar: URL?
+    var name: String?
 
     /// An open entry's pill, icon and name together, as the web app's open rail draws it.
     private static let openWidth = Theme.px(232)
@@ -500,7 +589,7 @@ private struct RailEntry: View {
         }
         .overlay(alignment: .leading) {
             if open {
-                Text(item.name)
+                Text(verbatim: name.flatMap { $0.isEmpty ? nil : $0 } ?? item.name)
                     .font(Theme.font(Theme.base, .medium))
                     .foregroundStyle(current || focused ? Color.white : Theme.gray400)
                     .lineLimit(1)
@@ -569,4 +658,13 @@ struct ComingSoonView: View {
         // Keeps focus somewhere on a page with nothing to press.
         .focusable()
     }
+}
+
+/// A place's own Back, asked before Back leaves it for Home: true when the page used it. SwiftUI
+/// gives Back to the shell's handler over one on the page, so the page registers here instead.
+@MainActor
+enum PageBack {
+    static var handler: (() -> Bool)?
+
+    static func handle() -> Bool { handler?() ?? false }
 }
