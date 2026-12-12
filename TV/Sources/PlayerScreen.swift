@@ -24,7 +24,8 @@ struct PlayerScreen: View {
         Group {
             if let model {
                 PlayerChrome(model: model, close: finish, playNext: { next in Task { await playOn(next) } }, finding: finding,
-                             leave: close, changeChannel: { step in Task { await changeChannel(step) } })
+                             leave: close, changeChannel: { step in Task { await changeChannel(step) } },
+                             switchVersion: { source in Task { await switchVersion(to: source) } })
                     // A new title starts the controls over.
                     .id(model.request.id)
             } else {
@@ -140,6 +141,21 @@ struct PlayerScreen: View {
         return next
     }
 
+    /// The version picked in the player's Versions panel, from where this one is (a live one at the edge).
+    private func switchVersion(to source: MediaSource) async {
+        guard let current = model, source.ownId != current.request.source.ownId else { return }
+        let at: Double? = current.isLive || current.position <= 0 ? nil : current.position * 1000
+        var request = PlayRequest(item: current.request.item, source: current.request.source,
+                                  playSessionId: current.request.playSessionId,
+                                  startMs: at, queue: current.request.queue)
+        request.audioLanguages = current.request.audioLanguages
+        let moved = await named(request, source)
+        guard model === current else { return }
+        AppLog.info("player", "versions: switching to \(source.ownId)")
+        current.stop()
+        await start(moved)
+    }
+
     /// A version that failed gives way to the next one in the list that hasn't, from `at` seconds.
     private func moveOn(from current: PlayerModel, at: Double) async -> Bool {
         guard model === current, let client = session.client, let userId = session.userId else { return false }
@@ -237,11 +253,11 @@ enum UnattendedPlays {
 }
 
 private enum PlayerFocus: Hashable {
-    case surface, bar, play, back, forward, tracks, audio, chapters, speed, fit, skip, next, keepWatching, stop, sync, episodes, stats, pip
+    case surface, bar, play, back, forward, tracks, audio, chapters, speed, fit, skip, next, keepWatching, stop, sync, episodes, stats, pip, versions
 }
 
 private enum PlayerPanel: Hashable {
-    case tracks, audio, chapters, speed, sync, episodes
+    case tracks, audio, chapters, speed, sync, episodes, versions
 }
 
 private struct PlayerChrome: View {
@@ -253,6 +269,8 @@ private struct PlayerChrome: View {
     var leave: () -> Void = {}
     /// Up or down on a channel's video: the next or previous channel.
     var changeChannel: (Int) -> Void = { _ in }
+    /// Plays another version of this title, picked in the Versions panel.
+    var switchVersion: (MediaSource) -> Void = { _ in }
     /// The stats over the video's corner.
     @State private var stats = false
 
@@ -464,6 +482,9 @@ private struct PlayerChrome: View {
                         closePanel()
                         input()
                         playNext(episode)
+                    }, pickVersion: { source in
+                        closePanel()
+                        switchVersion(source)
                     }) { closePanel() }
                 }
                 .transition(.move(edge: .trailing).combined(with: .opacity))
@@ -721,6 +742,11 @@ private struct PlayerChrome: View {
                         .focused($focus, equals: .episodes)
                         .css("player-button", ["data-name": "episodes"], focused: focus == .episodes)
                 }
+                // The title's other versions (a channel's other links), to switch to while it plays.
+                Button { open(.versions) } label: { Image(systemName: "square.stack.3d.up") }
+                    .buttonStyle(ControlIconStyle())
+                    .focused($focus, equals: .versions)
+                    .css("player-button", ["data-name": "versions"], focused: focus == .versions)
                 // Audio and subtitles each have their own button, so a long subtitle list doesn't
                 // bury the audio tracks.
                 Button { open(.audio) } label: { Image(systemName: "speaker.wave.2") }
@@ -1069,6 +1095,7 @@ private struct PlayerChrome: View {
         case .speed: .speed
         case .sync: .sync
         case .episodes: .episodes
+        case .versions: .versions
         case nil: nil
         }
         // The buttons are focusable again only once the panel has gone.
@@ -1262,8 +1289,12 @@ private struct PlayerPanelView: View {
     let panel: PlayerPanel
     /// Plays another episode, from the Episodes panel.
     let play: (Item) -> Void
+    /// Plays another version, from the Versions panel.
+    let pickVersion: (MediaSource) -> Void
     let done: () -> Void
     @State private var episodes: [Item] = []
+    /// The title's versions, as the server lists them now; nil while they're asked for.
+    @State private var versions: [MediaSource]?
     @EnvironmentObject private var prefs: Preferences
     /// Subtitles in other languages, which List only my languages keeps under More languages.
     @State private var allLanguages = false
@@ -1293,6 +1324,7 @@ private struct PlayerPanelView: View {
         case .sync: return ("player-menu-page", "timing")
         case .chapters: return ("dialog", "chapters")
         case .episodes: return ("dialog", "episodes")
+        case .versions: return ("player-menu", "versions")
         }
     }
 
@@ -1356,6 +1388,23 @@ private struct PlayerPanelView: View {
                         .font(Theme.font(Theme.xs))
                         .foregroundStyle(Theme.gray400)
                         .padding(.horizontal, Theme.px(12))
+                case .versions:
+                    group(L("Versions")) {
+                        if let versions {
+                            if versions.isEmpty {
+                                Text(L("No other versions right now."))
+                                    .font(Theme.font(Theme.sm))
+                                    .foregroundStyle(Theme.gray400)
+                                    .padding(.horizontal, Theme.px(12))
+                                    .focusable()
+                            }
+                            ForEach(versions, id: \.ownId) { source in
+                                versionRow(source)
+                            }
+                        } else {
+                            ProgressView().frame(maxWidth: .infinity)
+                        }
+                    }
                 case .episodes:
                     group(model.request.item.parentIndexNumber.map { L("Season %@", "\($0)") } ?? L("Episodes")) {
                         if episodes.isEmpty { ProgressView().frame(maxWidth: .infinity) }
@@ -1380,12 +1429,58 @@ private struct PlayerPanelView: View {
             // Once the rows are laid out, focus moves onto the one that's on.
             try? await Task.sleep(for: .milliseconds(60))
             landing = true
+            if panel == .versions {
+                await loadVersions()
+                try? await Task.sleep(for: .milliseconds(60))
+                landing = true
+            }
             if panel == .episodes {
                 await loadEpisodes()
                 try? await Task.sleep(for: .milliseconds(60))
                 landing = true
             }
         }
+    }
+
+    /// The versions to switch to: the server's list for this title, without YouTube-only ones and
+    /// the addons' notes (stream stats, tips) that are listed as versions but play nothing.
+    private func loadVersions() async {
+        let item = model.request.item
+        guard let client = session.client, let userId = session.userId,
+              let info = try? await client.playbackInfo(userId: userId, itemId: item.id) else { versions = []; return }
+        versions = (info.mediaSources ?? []).filter { source in
+            guard source.aiostreams?.ytId == nil else { return false }
+            let name = source.name ?? ""
+            return !name.contains("Stream Stats") && !name.hasPrefix("Playback Tip") && !name.hasPrefix("Tip:")
+        }
+    }
+
+    /// A version: its first line as the label, the rest smaller under it; the one playing ticked.
+    private func versionRow(_ source: MediaSource) -> some View {
+        let on = source.ownId == model.request.source.ownId
+        let lines = (source.name ?? L("Version")).split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        return Button { if !on { pickVersion(source) } } label: {
+            HStack(alignment: .top, spacing: Theme.px(10)) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: Theme.px(13), weight: .semibold))
+                    .opacity(on ? 1 : 0)
+                    .padding(.top, Theme.px(3))
+                VStack(alignment: .leading, spacing: Theme.px(2)) {
+                    Text(lines.first ?? "").font(Theme.font(15)).lineLimit(1)
+                    if lines.count > 1 {
+                        Text(lines.dropFirst().joined(separator: " · "))
+                            .font(Theme.font(Theme.xs)).foregroundStyle(Theme.gray400).lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, Theme.px(12))
+            .padding(.vertical, Theme.px(8))
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .buttonStyle(PanelRowStyle())
+        .css("player-menu-item", ["data-selected": cssFlag(on)])
+        .modifier(LandsFocus(on: on, landing: $landing))
     }
 
     /// The season playing, as its show lists it.
