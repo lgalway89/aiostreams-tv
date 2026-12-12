@@ -132,7 +132,7 @@ struct VersionsView: View {
                         .buttonStyle(VersionCardStyle())
                         .disabled(opening != nil)
                         .focused($focusedVersion, equals: source.ownId)
-                        .css("version", focused: focusedVersion == source.ownId)
+                        .css("version", focused: focusedVersion == source.ownId, shape: Theme.px(12))
                     }
                 }
                 .css("versions-list")
@@ -262,6 +262,7 @@ private struct VersionCard: View {
         }
         .padding(Theme.px(12))
         .frame(maxWidth: .infinity, alignment: .leading)
+        .css("version-play")
     }
 }
 

@@ -110,6 +110,8 @@ final class PlayerModel: ObservableObject {
     private var progressTimer: Timer?
     private var reported = false
     private var stopped = false
+    /// Reports the end as the position from now on: moving on past the up-next prompt.
+    private var endReported = false
 
     /// The account's track rules with the show's pick, and whether a pick here is remembered.
     let tracks: TrackRules
@@ -1282,7 +1284,7 @@ final class PlayerModel: ObservableObject {
         var body: [String: Any] = [
             "ItemId": request.item.id,
             "MediaSourceId": request.source.ownId,
-            "PositionTicks": Int64(position * 1000 * JellyfinClient.ticksPerMs),
+            "PositionTicks": Int64((endReported && !isLive && duration.isFinite && duration > 0 ? duration : position) * 1000 * JellyfinClient.ticksPerMs),
             "IsPaused": paused,
             "CanSeek": !isLive,
             "PlayMethod": "DirectPlay",
@@ -1301,6 +1303,11 @@ final class PlayerModel: ObservableObject {
         let payload = body(event.map { ["EventName": $0] } ?? [:])
         let client = client
         Task { await client.fire(path, body: payload) }
+    }
+
+    /// Has the reports from now on say this title played through.
+    func reportEnd() {
+        endReported = true
     }
 
     /// Saves the position on the server and hands the screen back to the app.
