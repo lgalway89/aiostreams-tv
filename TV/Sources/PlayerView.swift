@@ -354,6 +354,15 @@ final class PlayerModel: ObservableObject {
         // as Dolby MAT (tvOS 26 and later); off, they play as their 7.1 channels.
         options.objectAudioRendering = speakers.map { .render($0) } ?? .off
         options.isLive = isLive
+        // A live HLS channel plays on AVPlayer reading the origin's playlist itself. The engine's own
+        // live ingest stitched these channels' segments into one timeline, and the IPTV restreams behind
+        // them restart their timestamps every few minutes (EXT-X-DISCONTINUITY) or label 10 s segments as
+        // 6 s: on the ingest the sound drifted off the picture at those seams, where AVPlayer realigns
+        // both at every discontinuity. HEVC in MPEG-TS, which AVPlayer can't read, still goes back to the
+        // ingest on its own (nativeRemoteHLSIngestFallback); a raw MPEG-TS channel isn't HLS and stays.
+        if isLive, url.path.lowercased().hasSuffix(".m3u8") || url.query?.lowercased().contains(".m3u8") == true {
+            options.nativeRemoteHLS = true
+        }
         if sequential, !isLive {
             options.sequentialOrigin = true
             options.declaredDurationSeconds = declaredDuration.map { max($0 - archiveOffset, 1) }
