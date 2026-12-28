@@ -570,7 +570,8 @@ struct JellyfinClient: Sendable {
     private func send<T: Decodable>(_ method: String, _ path: String, query: [String: String?], body: [String: Any]?) async throws -> T {
         let data = try await raw(method, path, query: query, body: body)
         do {
-            return try Self.decoder.decode(T.self, from: data.isEmpty ? Data("{}".utf8) : data)
+            let answer = try Self.decoder.decode(T.self, from: data.isEmpty ? Data("{}".utf8) : data)
+            return LiveScores.hiding(in: answer)
         } catch {
             AppLog.warn("api", "\(path): could not read the answer: \(error)")
             throw JellyfinError(status: 0, message: L("The server sent something unexpected."))

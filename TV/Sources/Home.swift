@@ -50,6 +50,7 @@ struct HomeView: View {
     @State private var channels: [Item] = []
     @State private var airing: [String: Item] = [:]
     @State private var libraries: [HomeRow] = []
+    @ObservedObject private var sports = SportsStore.shared
     @State private var loading = true
     @State private var error: String?
     @State private var choice: VersionChoice?
@@ -100,6 +101,10 @@ struct HomeView: View {
                 }
                 if !merging && !nextUp.isEmpty {
                     WideRow(id: "next-up", title: L("Next up"), items: nextUp, left: seriesLeft, nextUp: nextUpIds, play: play) { EmptyView() }
+                }
+                if let home = sports.board?.home {
+                    if !home.live.isEmpty { SportsRow(title: "Live now", events: home.live) { openPlace(.sports) } }
+                    if !home.teams.isEmpty { SportsRow(title: "My teams", events: home.teams) { openPlace(.sports) } }
                 }
                 if !channels.isEmpty && prefs.liveTv == "home" {
                     LiveRow(channels: channels, airing: airing, play: playChannel) {

@@ -2,11 +2,11 @@ import SwiftUI
 
 /// The places the rail leads to, in the web app's order (components/layout.tsx).
 enum Place: String, CaseIterable, Identifiable {
-    case account, home, discover, live, search, favourites, playlists, together, calendar, activity, settings
+    case account, home, discover, live, sports, search, favourites, playlists, together, calendar, activity, settings
 
     var id: String { rawValue }
 
-    static let main: [Place] = [.home, .discover, .live, .search, .favourites, .playlists, .together, .calendar, .activity]
+    static let main: [Place] = [.home, .discover, .live, .sports, .search, .favourites, .playlists, .together, .calendar, .activity]
 
     /// What the start page setting offers, as the web app's (lib/start-page.ts).
     static let startPages: [Place] = [.home, .discover, .live, .favourites, .calendar, .activity]
@@ -43,6 +43,7 @@ enum Place: String, CaseIterable, Identifiable {
         case .home: return L("Home")
         case .discover: return L("Discover")
         case .live: return L("Live TV")
+        case .sports: return "Sports"
         case .search: return L("Search")
         case .favourites: return L("Favourites")
         case .playlists: return L("Playlists")
@@ -60,6 +61,7 @@ enum Place: String, CaseIterable, Identifiable {
         case .home: return "house"
         case .discover: return "safari"
         case .live: return "play.tv"
+        case .sports: return "sportscourt"
         case .search: return "magnifyingglass"
         case .favourites: return "heart"
         case .playlists: return "list.bullet.rectangle.portrait"
@@ -202,6 +204,12 @@ struct MainView: View {
             Task { await findLiveTV() }
         }
         .task { await session.readServerKind() }
+        // Fixtures for the Sports tab and Home, and whether this profile shows scores.
+        .task(id: session.userId) {
+            guard let client = session.client, let userId = session.userId else { return }
+            await SportsStore.shared.run(client: client, userId: userId)
+        }
+        .onDisappear { SportsStore.shared.stop() }
         // Custom CSS, as the synced settings and the server's info have it.
         .task(id: styleKey) {
             CustomStyles.shared.setRoot(navigation: prefs.tvNavigation, blurSpoilers: prefs.blurSpoilers,
@@ -268,6 +276,7 @@ struct MainView: View {
         case .discover: DiscoverView()
         case .live:
             if let liveView { LiveTVView(view: liveView) } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+        case .sports: SportsView()
         case .search: SearchView()
         case .favourites: FavouritesView()
         case .playlists: PlaylistsView()
@@ -468,7 +477,7 @@ struct MainView: View {
                 .css("brand-logo")
                 .frame(width: Theme.px(24), height: Theme.px(32))
                 .padding(.horizontal, Theme.px(14))
-                .padding(.bottom, Theme.px(24))
+                .padding(.bottom, Theme.px(12))
             entry(.account)
             Rectangle().fill(.white.opacity(0.1)).frame(height: Theme.px(1))
                 .padding(.horizontal, Theme.px(12))
@@ -479,7 +488,8 @@ struct MainView: View {
         }
         .css("tv-rail")
         .padding(.horizontal, Theme.px(12))
-        .padding(.vertical, Theme.px(32))
+        // Room for Sports, a tenth place.
+        .padding(.vertical, Theme.px(16))
         // The rail keeps its icons' width when it opens: its names are drawn beside the buttons,
         // not in them, so the page stays to their right and a press right reaches it.
         .frame(width: Theme.px(80), alignment: .leading)
