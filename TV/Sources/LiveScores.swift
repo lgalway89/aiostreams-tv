@@ -37,8 +37,11 @@ enum LiveScores {
         item.channelName = item.channelName.map(SportsSpoilers.hide)
         item.episodeTitle = item.episodeTitle.map(SportsSpoilers.hide)
         item.overview = item.overview.map(SportsSpoilers.hide)
-        item.currentProgram?.name = item.currentProgram?.name.map(SportsSpoilers.hide)
-        item.currentProgram?.episodeTitle = item.currentProgram?.episodeTitle.map(SportsSpoilers.hide)
+        if var programme = item.currentProgram {
+            programme.name = programme.name.map(SportsSpoilers.hide)
+            programme.episodeTitle = programme.episodeTitle.map(SportsSpoilers.hide)
+            item.currentProgram = programme
+        }
         return item
     }
 }
