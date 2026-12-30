@@ -80,6 +80,7 @@ struct HomeView: View {
         .task { if libraries.isEmpty && hero.isEmpty { await load() } }
         .refreshOnReturn { await load() }
         .reloadOnWatchChange { await load() }
+        .watchesGames()
         .playFlow($choice) { Task { await load() } }
     }
 

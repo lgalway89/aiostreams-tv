@@ -70,6 +70,21 @@ struct SportsBoard: Decodable, Hashable {
     var home: Home
 }
 
+/// A channel showing a game, by the id AIOStreams' Live TV knows it by.
+struct GameChannel: Decodable, Hashable, Identifiable {
+    var id: String
+    var name: String
+    /// What its guide says is on, for a channel that is always there.
+    var note: String?
+}
+
+struct GameChannels: Decodable, Hashable {
+    /// `ready` has a channel sure enough to play; `choose` only has ones to ask about.
+    var state: String
+    var message: String?
+    var channels: [GameChannel]
+}
+
 @MainActor
 final class SportsStore: ObservableObject {
     static let shared = SportsStore()
@@ -120,6 +135,11 @@ final class SportsStore: ObservableObject {
             AppLog.warn("sports", "fixtures didn't load: \(error.localizedDescription)")
             failed = true
         }
+    }
+
+    /// The channels showing a game, best first.
+    func channels(for event: SportsEvent) async throws -> GameChannels {
+        try await ask("GET", "channels", [URLQueryItem(name: "event", value: event.id)])
     }
 
     /// Shows or hides scores for this profile.

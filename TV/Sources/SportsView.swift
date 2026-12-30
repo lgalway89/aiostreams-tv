@@ -51,6 +51,7 @@ struct SportsView: View {
         }
         .edgeToEdge()
         .css("sports")
+        .watchesGames()
         .task { await store.load() }
     }
 
@@ -109,7 +110,7 @@ struct SportsRow: View {
             .focusSection()
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: Theme.px(16)) {
-                    ForEach(events) { MatchCard(event: $0, open: openSports) }
+                    ForEach(events) { MatchCard(event: $0) }
                 }
                 .pagePadding()
                 .padding(.vertical, Theme.px(8))
@@ -121,15 +122,20 @@ struct SportsRow: View {
     }
 }
 
-/// One game or session. On the Sports tab pressing it does nothing yet.
+/// One game or session. Pressing it plays the channel showing it; holding it offers the channels.
 struct MatchCard: View {
     let event: SportsEvent
-    var open: (() -> Void)? = nil
+    @EnvironmentObject private var session: Session
+    @EnvironmentObject private var watcher: GameWatcher
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.px(8)) {
-            Button { open?() } label: { face }
+            Button { watcher.watch(event, list: false, session: session) } label: { face }
                 .buttonStyle(CardStyle())
+                .contextMenu {
+                    Button { watcher.watch(event, list: false, session: session) } label: { Label("Watch", systemImage: "play.fill") }
+                    Button { watcher.watch(event, list: true, session: session) } label: { Label("Choose channel", systemImage: "list.bullet") }
+                }
             VStack(alignment: .leading, spacing: Theme.px(2)) {
                 Text(event.title).font(Theme.font(15, .semibold)).lineLimit(1)
                 Text([event.league.name, event.session, "\(event.day), \(event.time)"].compactMap { $0 }.joined(separator: " · "))
