@@ -14,6 +14,10 @@ struct SportsView: View {
         "results": "No games finished in the last week.",
     ]
 
+    /// Sections of the app's own, after the service's: there whether or not it answers.
+    private static let own = [ChannelGroup(id: "channels", name: "Channels"), ChannelGroup(id: "replays", name: "Replays")]
+    private var own: String? { Self.own.first { $0.id == picked }?.id }
+
     private var section: SportsSection? {
         let sections = store.board?.sections ?? []
         return sections.first { $0.id == picked } ?? sections.first { $0.count > 0 } ?? sections.first
@@ -23,8 +27,12 @@ struct SportsView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: Theme.px(28)) {
                 PageTitle(text: "Sports")
-                if let section {
-                    controls(section)
+                controls
+                if own == "channels" {
+                    SportsChannels()
+                } else if own == "replays" {
+                    SportsReplays()
+                } else if let section {
                     ForEach(section.groups, id: \.title) { group in
                         SportsRow(title: group.title, events: group.events)
                     }
@@ -55,7 +63,7 @@ struct SportsView: View {
         .task { await store.load() }
     }
 
-    private func controls(_ section: SportsSection) -> some View {
+    private var controls: some View {
         VStack(alignment: .leading, spacing: Theme.px(16)) {
             HStack(spacing: Theme.px(8)) {
                 ForEach(store.board?.sections ?? []) { item in
@@ -63,7 +71,14 @@ struct SportsView: View {
                         Self.last = item.id
                         picked = item.id
                     }
-                    .buttonStyle(SoftPillStyle(selected: item.id == section.id))
+                    .buttonStyle(SoftPillStyle(selected: own == nil && item.id == section?.id))
+                }
+                ForEach(Self.own) { item in
+                    Button(item.name) {
+                        Self.last = item.id
+                        picked = item.id
+                    }
+                    .buttonStyle(SoftPillStyle(selected: item.id == own))
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -91,23 +106,14 @@ struct SportsView: View {
     }
 }
 
-/// A titled row of games, on the Sports tab and on Home.
+/// A titled row of games.
 struct SportsRow: View {
     let title: String
     let events: [SportsEvent]
-    var openSports: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.px(12)) {
-            HStack {
-                Text(title).css("media-row-title").font(Theme.font(Theme.xl, .semibold))
-                Spacer()
-                if let openSports {
-                    Button(action: openSports) { Label("Sports", systemImage: "sportscourt") }.buttonStyle(SoftPillStyle())
-                }
-            }
-            .pagePadding()
-            .focusSection()
+            Text(title).css("media-row-title").font(Theme.font(Theme.xl, .semibold)).pagePadding()
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: Theme.px(16)) {
                     ForEach(events) { MatchCard(event: $0) }

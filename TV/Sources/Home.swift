@@ -45,12 +45,7 @@ struct HomeView: View {
     /// Episodes of shows you follow airing soon (Jellyfin's Shows/Upcoming), as the web app's row.
     @State private var upcoming: [Item] = []
     @Environment(\.openRoute) private var openRoute
-    @Environment(\.openPlace) private var openPlace
-    /// Favourite channels, then ones played here lately, with what's on: on a server with Live TV.
-    @State private var channels: [Item] = []
-    @State private var airing: [String: Item] = [:]
     @State private var libraries: [HomeRow] = []
-    @ObservedObject private var sports = SportsStore.shared
     @State private var loading = true
     @State private var error: String?
     @State private var choice: VersionChoice?
@@ -80,7 +75,6 @@ struct HomeView: View {
         .task { if libraries.isEmpty && hero.isEmpty { await load() } }
         .refreshOnReturn { await load() }
         .reloadOnWatchChange { await load() }
-        .watchesGames()
         .playFlow($choice) { Task { await load() } }
     }
 
@@ -102,17 +96,6 @@ struct HomeView: View {
                 }
                 if !merging && !nextUp.isEmpty {
                     WideRow(id: "next-up", title: L("Next up"), items: nextUp, left: seriesLeft, nextUp: nextUpIds, play: play) { EmptyView() }
-                }
-                if let home = sports.board?.home {
-                    if !home.live.isEmpty { SportsRow(title: "Live now", events: home.live) { openPlace(.sports) } }
-                }
-                if !channels.isEmpty && prefs.liveTv == "home" {
-                    LiveRow(channels: channels, airing: airing, play: playChannel) {
-                        Button { openPlace(.live) } label: {
-                            Label(L("All channels"), systemImage: "play.tv")
-                        }
-                        .buttonStyle(SoftPillStyle())
-                    }
                 }
                 if !upcoming.isEmpty {
                     // Nothing to play yet, so a card opens its show.
@@ -138,29 +121,6 @@ struct HomeView: View {
             }
             .css("home-rows")
             .padding(.bottom, Theme.px(64))
-    }
-
-    /// The Live TV row's channels, as the web app's: favourites, then those played here lately.
-    private func loadChannels(client: JellyfinClient, userId: String) async {
-        let limit = 20
-        let favourites: ItemsResult? = try? await client.get("/LiveTv/Channels", [
-            "userId": userId, "IsFavorite": "true", "Limit": String(limit), "AddCurrentProgram": "true",
-        ])
-        let recents = await RecentChannels.current(client: client, userId: userId)
-        var seen = Set<String>()
-        let row = (favourites?.items ?? []) + recents
-        channels = Array(row.filter { seen.insert($0.id).inserted }.prefix(limit))
-        // What's on each now, in one ask, as recent channels come without it.
-        guard !channels.isEmpty else { return }
-        let now: ItemsResult? = try? await client.post("/LiveTv/Programs", body: [
-            "UserId": userId, "ChannelIds": channels.map(\.id), "IsAiring": true, "Fields": ["Overview"],
-        ])
-        airing = Dictionary((now?.items ?? []).compactMap { programme in programme.channelId.map { ($0, programme) } }) { first, _ in first }
-    }
-
-    private func playChannel(_ channel: Item) {
-        RecentChannels.note(channel.id)
-        choice = VersionChoice(item: channel, startMs: nil, mode: .straight)
     }
 
     /// An upcoming episode's show, or the title itself.
@@ -215,16 +175,13 @@ struct HomeView: View {
         } }
         do {
             let viewsResult: ItemsResult = try await client.get("/UserViews", ["userId": userId])
-            let allViews = viewsResult.items ?? []
-            let views = allViews.filter(isBrowsable)
+            let views = (viewsResult.items ?? []).filter(isBrowsable)
             // A catalog that needs a genre stays off Home, as the web app's does: AIOMetadata's
             // "Show on home" turned off makes a catalog need one.
             let hidesGenreRequired = (session.features["genreRequired"] ?? 0) > 0
-            let onHome = Set(views.filter { !hidesGenreRequired || $0.aiostreams?.genreRequired != true }.map(\.id))
-            if allViews.contains(where: { $0.collectionType == "livetv" }) {
-                Task { await loadChannels(client: client, userId: userId) }
-            }
-
+            let onHome = Set(views.filter { !hidesGenreRequired || $0.aiostreams?.genreRequired != true }
+                // Everything sport is on the Sports tab.
+                .filter { !isSportsView($0) }.map(\.id))
             // Each library's head, in the configuration's order, as each arrives.
             var heads: [Int: (Item, [Item])] = [:]
             await withTaskGroup(of: (Int, Item, [Item]).self) { group in
@@ -791,39 +748,11 @@ func untilLabel(_ date: Date) -> String {
 
 /// Channels as wide cards: the logo over a dark tile, the channel's name and what's on, with how far
 /// through it is. Selecting one plays it live.
-struct LiveRow<Action: View>: View {
-    let channels: [Item]
-    let airing: [String: Item]
-    let play: (Item) -> Void
-    @ViewBuilder let action: () -> Action
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: Theme.px(12)) {
-            HStack {
-                Text(L("Live TV")).font(Theme.font(Theme.xl, .semibold))
-                Spacer()
-                action()
-            }
-            .pagePadding()
-            .focusSection()
-            ScrollView(.horizontal) {
-                LazyHStack(alignment: .top, spacing: Theme.px(16)) {
-                    ForEach(channels) { channel in
-                        ChannelCard(channel: channel, airing: airing[channel.id]) { play(channel) }
-                    }
-                }
-                .pagePadding()
-                .padding(.vertical, Theme.px(8))
-            }
-            .edgeToEdge()
-        }
-        .focusSection()
-    }
-}
-
 struct ChannelCard: View {
     let channel: Item
     let airing: Item?
+    /// Lists its links, when held.
+    var choose: (() -> Void)? = nil
     let action: () -> Void
 
     /// What's on: from the guide, else what the channel list sent along.
@@ -858,6 +787,12 @@ struct ChannelCard: View {
                 .clipShape(RoundedRectangle(cornerRadius: Theme.px(8), style: .continuous))
             }
             .buttonStyle(CardStyle())
+            .contextMenu {
+                if let choose {
+                    Button(action: action) { Label(L("Play"), systemImage: "play.fill") }
+                    Button(action: choose) { Label(L("Choose a version"), systemImage: "list.bullet") }
+                }
+            }
             VStack(alignment: .leading, spacing: Theme.px(2)) {
                 HStack(spacing: Theme.px(6)) {
                     if let number = channel.channelNumber {

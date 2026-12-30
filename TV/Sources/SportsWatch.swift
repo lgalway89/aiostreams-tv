@@ -39,6 +39,12 @@ final class GameWatcher: ObservableObject {
         once { try await self.start(channel, session: session) }
     }
 
+    /// A channel Live TV listed.
+    func play(_ channel: Item, mode: PlayMode) {
+        RecentChannels.note(channel.id)
+        choice = VersionChoice(item: channel, startMs: nil, mode: mode)
+    }
+
     private func once(_ work: @escaping @MainActor () async throws -> Void) {
         guard !busy else { return }
         busy = true
@@ -56,8 +62,7 @@ final class GameWatcher: ObservableObject {
         guard let client = session.client, let userId = session.userId else { throw URLError(.userAuthenticationRequired) }
         let item = try await Self.item(channel.id, client: client, userId: userId)
         say(nil)
-        RecentChannels.note(item.id)
-        choice = VersionChoice(item: item, startMs: nil, mode: .straight)
+        play(item, mode: .straight)
     }
 
     /// The channel as Live TV has it. The server knows one only once it has listed it.
