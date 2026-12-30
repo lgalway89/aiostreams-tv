@@ -104,7 +104,6 @@ struct HomeView: View {
                 }
                 if let home = sports.board?.home {
                     if !home.live.isEmpty { SportsRow(title: "Live now", events: home.live) { openPlace(.sports) } }
-                    if !home.teams.isEmpty { SportsRow(title: "My teams", events: home.teams) { openPlace(.sports) } }
                 }
                 if !channels.isEmpty && prefs.liveTv == "home" {
                     LiveRow(channels: channels, airing: airing, play: playChannel) {

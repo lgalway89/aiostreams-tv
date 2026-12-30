@@ -7,13 +7,11 @@ struct SportsTeam: Decodable, Hashable, Identifiable {
     var name: String
     var short: String
     var crest: String?
-    var followed: Bool
 }
 
 struct SportsLeague: Decodable, Hashable {
     var id: String
     var name: String
-    var pinned: Bool
 }
 
 struct SportsEvent: Decodable, Hashable, Identifiable {
@@ -35,11 +33,8 @@ struct SportsEvent: Decodable, Hashable, Identifiable {
     var day: String
     var status: String
     var statusText: String
-    var followed: Bool
     /// Sent only to a profile that shows scores.
     var score: Score?
-
-    var teams: [SportsTeam] { [home, away].compactMap { $0 } }
 }
 
 struct SportsGroup: Decodable, Hashable {
@@ -55,8 +50,6 @@ struct SportsSection: Decodable, Hashable, Identifiable {
 }
 
 struct SportsProfile: Decodable, Hashable {
-    var teams: [String]
-    var leagues: [String]
     var showScores: Bool
 }
 
@@ -69,7 +62,6 @@ struct SportsSource: Decodable, Hashable {
 struct SportsBoard: Decodable, Hashable {
     struct Home: Decodable, Hashable {
         var live: [SportsEvent]
-        var teams: [SportsEvent]
     }
 
     var profile: SportsProfile
@@ -78,19 +70,11 @@ struct SportsBoard: Decodable, Hashable {
     var home: Home
 }
 
-struct SportsLeagueTeams: Decodable, Hashable, Identifiable {
-    var id: String
-    var name: String
-    var pinned: Bool
-    var teams: [SportsTeam]
-}
-
 @MainActor
 final class SportsStore: ObservableObject {
     static let shared = SportsStore()
 
     @Published private(set) var board: SportsBoard?
-    @Published private(set) var leagues: [SportsLeagueTeams] = []
     /// The service didn't answer the last time it was asked.
     @Published private(set) var failed = false
 
@@ -109,7 +93,7 @@ final class SportsStore: ObservableObject {
 
     /// Keeps the fixtures fresh for this profile until cancelled.
     func run(client: JellyfinClient, userId: String) async {
-        if self.userId != userId { board = nil; leagues = [] }
+        if self.userId != userId { board = nil }
         host = client.base.host
         self.userId = userId
         LiveScores.use(userId)
@@ -138,20 +122,11 @@ final class SportsStore: ObservableObject {
         }
     }
 
-    func loadTeams() async {
-        struct Answer: Decodable { var leagues: [SportsLeagueTeams] }
-        if let answer: Answer = try? await ask("GET", "teams", []), answer.leagues != leagues { leagues = answer.leagues }
-    }
-
-    func follow(_ team: SportsTeam) { change("team", team.id, on: !team.followed) }
-    func pin(_ league: String, on: Bool) { change("league", league, on: on) }
-    func showScores(_ on: Bool) { change("scores", "", on: on) }
-
-    private func change(_ kind: String, _ id: String, on: Bool) {
+    /// Shows or hides scores for this profile.
+    func showScores(_ on: Bool) {
         struct Answer: Decodable { var profile: SportsProfile }
         Task {
-            let query = [URLQueryItem(name: "kind", value: kind), URLQueryItem(name: "id", value: id),
-                         URLQueryItem(name: "on", value: on ? "1" : "0")]
+            let query = [URLQueryItem(name: "kind", value: "scores"), URLQueryItem(name: "on", value: on ? "1" : "0")]
             do {
                 let _: Answer = try await ask("POST", "profile", query)
             } catch {
@@ -160,7 +135,6 @@ final class SportsStore: ObservableObject {
                 return
             }
             await load()
-            if !leagues.isEmpty { await loadTeams() }
         }
     }
 
