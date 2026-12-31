@@ -11,6 +11,14 @@ struct LoadingSplash: View {
         return item.productionYear.map(String.init)
     }
 
+    // KodeLab: branding. The title's name, then its episode or year, only what the item has.
+    private var titleLine: String {
+        let name = item.isEpisode ? (item.seriesName ?? item.displayTitle) : (item.name ?? "")
+        return [name, line ?? ""].filter { !$0.isEmpty }.reduce(into: [String]()) { parts, part in
+            if !parts.contains(part) { parts.append(part) }
+        }.joined(separator: " · ")
+    }
+
     var body: some View {
         ZStack {
             Color.black
@@ -18,13 +26,17 @@ struct LoadingSplash: View {
                 .css("player-cover-image")
                 .opacity(0.3)
             VStack(spacing: Theme.px(24)) {
-                logo
-                if let line, !line.isEmpty {
-                    Text(line)
+                // KodeLab: branding. The K mark and wordmark in place of the title's logo; the
+                // title (and episode or year) stays as one quiet line beneath it.
+                KodeLabSplashLockup()
+                    .css("player-cover-logo")
+                if !titleLine.isEmpty {
+                    Text(titleLine)
                         .css("player-cover-detail")
                         .font(Theme.font(Theme.lg, .medium))
-                        .foregroundStyle(.white.opacity(0.85))
+                        .foregroundStyle(Color(kodeLab: KodeLab.foreground).opacity(0.7))
                         .lineLimit(1)
+                        .padding(.top, Theme.px(4))
                 }
                 LoadingBar()
                     .css("player-cover-bar")

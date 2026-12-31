@@ -11,6 +11,7 @@ struct AIOStreamsTVApp: App {
 
     init() {
         CrashReport.install()
+        GlassHome.prepare() // KodeLab: glass home
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         AppLog.info("app", "started \(AppInfo.version) on \(AppInfo.deviceModel) tvOS \(UIDevice.current.systemVersion)")
     }

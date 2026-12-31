@@ -1,0 +1,60 @@
+import Foundation
+// KodeLab: glass home. Dropdown options, merged lists and the services bar.
+func runGlassBrowseTests() {
+    func make(_ provider: String, _ names: [String], type: (String) -> String? = { $0.hasSuffix("Movies") ? "movies" : "tvshows" }) -> [GlassSource] {
+        names.map { GlassSource(providerId: "p-\(provider)", provider: provider, id: "\(provider)/\($0)", name: $0, genre: "None", collectionType: type($0)) }
+    }
+    check(glassLabel("Action Movies") == ("Action", .movies, false), "glass: genre label")
+    check(glassLabel("Top Rated Series") == ("Top Rated", .series, true), "glass: list label")
+    check(glassLabel("Top 10 Movies") == ("Top 10", .movies, true), "glass: top 10")
+    check(glassLabel("New Docuseries") == ("New", nil, true), "glass: New Docuseries is the list New")
+    check(glassLabel("Docuseries") == ("Docuseries", nil, false), "glass: Docuseries is a genre")
+    check(glassLabel("Popular Documentaries").label == "Popular", "glass: Popular Documentaries is Popular")
+    check(glassLabel("Movies").label == "Movies" && glassLabel("").label == "", "glass: a bare or empty name survives")
+    check(glassLabel("Newsroom Series").isList == false, "glass: a word starting with New is not the list")
+
+    let all = make("Netflix", ["New Movies", "New Series", "Popular Movies", "Popular Series", "Action Movies", "Anime Movies", "Anime Series", "Reality Series"])
+        + make("Apple TV+", ["New Movies", "Popular Movies", "Action Movies", "Western Movies"])
+        + make("Crunchyroll", ["Popular Movies", "Popular Series", "Action Series", "Anime Series", "Fantasy Series"])
+        + make("Hayu", ["New Series"])
+        + make("Magellan", ["Popular Documentaries", "Docuseries"], type: { $0 == "Docuseries" ? "tvshows" : "movies" })
+    let movies = GlassBrowseIndex(kind: .movies, medium: .movies, sources: all)
+    check(movies.lists(provider: nil) == ["Popular", "New"], "glass: lists in fixed order")
+    check(movies.genres(provider: nil) == ["Action", "Anime", "Western"], "glass: genres sorted, movies only")
+    check(!movies.providers.contains { $0.name == "Hayu" }, "glass: a service without movies is left out")
+    let opening = movies.settled(GlassSelection())
+    check(opening.list == "Popular" && opening.genre == nil, "glass: opens on Popular")
+    check(movies.plan(opening).map(\.provider) == ["Netflix", "Apple TV+", "Crunchyroll", "Magellan"], "glass: one list per service")
+    let western = movies.settled(GlassSelection(list: "New", genre: "Western"))
+    check(western.list == nil && movies.plan(western).map(\.id) == ["Apple TV+/Western Movies"], "glass: a genre replaces the list")
+    check(movies.settled(GlassSelection(providerId: "p-Netflix", genre: "Western")).list == "Popular", "glass: a genre the service lacks falls back")
+    check(movies.settled(GlassSelection(providerId: "gone")).providerId == nil, "glass: a removed service falls back to all")
+    let own = movies.settled(GlassSelection(providerId: "p-Netflix", list: "New", viewId: "v1"))
+    check(own.viewId == "v1" && own.providerId == nil && own.list == nil && movies.plan(own).isEmpty, "glass: own catalog replaces the services")
+
+    let anime = GlassBrowseIndex(kind: .anime, medium: .series, sources: all)
+    check(anime.providers.map(\.name) == ["Netflix", "Crunchyroll"], "glass: anime services")
+    check(anime.genres(provider: nil) == ["Action", "Fantasy"], "glass: anime genres come from Crunchyroll")
+    check(anime.plan(anime.settled(GlassSelection())).map(\.id) == ["Crunchyroll/Popular Series", "Netflix/Anime Series"], "glass: anime merges both")
+    check(anime.sources.filter(anime.screens).map(\.id) == ["Netflix/Anime Series"], "glass: only other services' anime is screened")
+    check(!movies.sources.contains(where: movies.screens), "glass: movies are never screened")
+    check(!glassLooksAnime(["Animation", "Comedy"]) && !glassLooksAnime(["Animation", "Kids"]), "glass: sitcoms and kids' cartoons are not anime")
+    check(!glassLooksAnime(["Family", "Animation", "Fantasy"]), "glass: family animation is not anime")
+    check(glassLooksAnime(["Animation", "Action & Adventure", "Comedy"]) && glassLooksAnime(["Animation", "Drama"]) && glassLooksAnime([]), "glass: action comedy, drama and unknown stay")
+    let noCrunchyroll = GlassBrowseIndex(kind: .anime, medium: .movies, sources: all.filter { $0.provider != "Crunchyroll" })
+    check(noCrunchyroll.plan(noCrunchyroll.settled(GlassSelection())).map(\.id) == ["Netflix/Anime Movies"], "glass: anime without an all-anime service")
+    let netflixAnime = anime.settled(GlassSelection(providerId: "p-Netflix"))
+    check(netflixAnime.list == nil && netflixAnime.genre == nil && anime.plan(netflixAnime).map(\.id) == ["Netflix/Anime Series"], "glass: Netflix anime")
+    let empty = GlassBrowseIndex(kind: .anime, medium: .series, sources: [])
+    check(empty.plan(empty.settled(GlassSelection())).isEmpty, "glass: nothing at all")
+    let many = GlassBrowseIndex(kind: .movies, medium: .movies, sources: (0..<20).flatMap { make("S\($0)", ["Popular Movies"]) })
+    check(many.plan(many.settled(GlassSelection())).count == 8, "glass: merges eight at most")
+
+    var seen: Set<String> = ["b"]
+    check(glassInterleave([["a", "b", "c"], ["d", "a"], []], seen: &seen) { $0 } == ["a", "d", "c"], "glass: interleaves without repeats")
+    check(glassInterleave([[String]](), seen: &seen) { $0 }.isEmpty, "glass: no pages")
+    check(glassServicesIndex([["Heist", "Space"], ["Netflix", "Hulu", nil, "Max"]]) == 1, "glass: finds the services library")
+    check(glassServicesIndex([["Netflix", "Hulu"]]) == nil, "glass: two services are not a bar")
+    check(serviceStyle(for: "Tubi TV").flatMap(serviceLogoAsset) == "service-tubi", "glass: logo by any spelling")
+    check(serviceStyle(for: "Magellan").flatMap(serviceLogoAsset) == nil, "glass: typed name without a logo")
+}

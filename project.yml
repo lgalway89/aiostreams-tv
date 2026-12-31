@@ -132,8 +132,10 @@ targets:
         CFBundleDevelopmentRegion: en
         CFBundleLocalizations: [en, ar, de, el, es, fr, id, it, ms, pl, pt-BR, pt-PT, ro, tr, zh-Hans]
         LSRequiresIPhoneOS: true
+        # KodeLab: branding. A static launch screen: the K mark on KodeLab near-black (#0c0c0c).
         UILaunchScreen:
-          UIColorName: ""
+          UIColorName: KodeLabLaunchBackground
+          UIImageName: KodeLabLaunchMark
         UIUserInterfaceStyle: Dark
         UIBackgroundModes:
           - audio

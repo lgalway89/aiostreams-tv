@@ -1,3 +1,53 @@
+# AIOStreams Glass for Apple TV
+
+A glass redesign of the unofficial AIOStreams Apple TV app, by KodeLab. Not affiliated with or supported by the AIOStreams project or the original port. Please report problems with this version here, not to them.
+
+**All the hard work underneath is theirs:**
+
+- [Viren070/AIOStreams](https://github.com/Viren070/AIOStreams): AIOStreams itself.
+- [wizaarddlabs/aiostreams-applebuilds](https://github.com/wizaarddlabs/aiostreams-applebuilds): the Apple TV, iPhone and iPad port this is forked from.
+- [AetherEngine](https://github.com/superuser404notfound/AetherEngine): the player.
+- Mac version of this design: [aiostreams-glass-desktop](https://github.com/Encrypted02/aiostreams-glass-desktop).
+- Layout inspired by [watched.cv](https://watched.cv).
+
+## What's different
+
+Based on **v0.18.3**, changed December 2026. Only the Apple TV app is changed. The original has moved on since (2.x), and this does not include its newer features yet.
+
+- Full screen hero, and the page takes on the colours of the title showing
+- Glass bar of streaming services, with genre tabs inside each one
+- Movies, Series and Anime pages with genre, list and service filters
+- Top 10 rows, Surprise Me, and stream badges in the version picker
+- Smarter Continue Watching, auto skip intro, sleep timer, Hide watched, recent searches
+
+The services bar, genre tabs and Top 10 rows are built from **your own** catalogs and collections, so they appear only if your AIOStreams setup has them. No server, account, addon or key is included.
+
+## Build it
+
+There is no ready made IPA. On a Mac with Xcode 27, Node 24, pnpm 11, Rust and XcodeGen:
+
+```bash
+scripts/make-ipa.sh tvos
+```
+
+That makes `build/AIOStreams-tvOS.ipa`, unsigned. Sign and install it with a tool that supports tvOS, such as atvloadly. With a free Apple ID it has to be signed again every 7 days. It uses the same app ID as the original, so change the ID when you sign if you want to keep both.
+
+To run the checks for the added logic:
+
+```bash
+bash tools/kodelab-tests/run.sh
+```
+
+The added code is mostly in `TV/Sources/KodeLab/`. Service names are typed instead of drawn as logos, because the logos belong to their owners.
+
+## License
+
+AGPL-3.0, the same as the original. See [LICENSE](LICENSE). If you share a changed version, share its source too.
+
+---
+
+The original README follows.
+
 # AIOStreams for iOS/iPadOS and Apple TV
 
 An unofficial iPhone, iPad and Apple TV port of the [AIOStreams](https://github.com/Viren070/AIOStreams) app, playing through [AetherEngine](https://github.com/superuser404notfound/AetherEngine).

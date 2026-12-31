@@ -232,6 +232,7 @@ private struct VersionCard: View {
             .frame(width: Theme.px(36), height: Theme.px(36))
             .css("version-play-icon")
             VStack(alignment: .leading, spacing: Theme.px(4)) {
+                StreamBadgeRow(source: source) // KodeLab: stream badges (shows nothing unless the data proves one)
                 Text(source.label)
                     .css("version-name")
                     .font(Theme.font(Theme.base, .medium))

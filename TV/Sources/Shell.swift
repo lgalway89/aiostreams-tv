@@ -2,11 +2,15 @@ import SwiftUI
 
 /// The places the rail leads to, in the web app's order (components/layout.tsx).
 enum Place: String, CaseIterable, Identifiable {
-    case account, home, discover, live, search, favourites, playlists, together, calendar, activity, settings
+    case account, home, movies, series, anime, collections, discover, live, search, favourites, playlists, together, calendar, activity, settings
 
     var id: String { rawValue }
 
     static let main: [Place] = [.home, .discover, .live, .search, .favourites, .playlists, .together, .calendar, .activity]
+
+    // KodeLab: glass home. The named tabs across the top; the rest are under More, or search's own icon.
+    static let tabs: [Place] = [.home, .movies, .series, .anime, .collections]
+    static let more: [Place] = [.discover, .live, .favourites, .playlists, .together, .calendar, .activity]
 
     /// What the start page setting offers, as the web app's (lib/start-page.ts).
     static let startPages: [Place] = [.home, .discover, .live, .favourites, .calendar, .activity]
@@ -32,7 +36,7 @@ enum Place: String, CaseIterable, Identifiable {
     /// The kind of page, for the background from artwork (the web app's `artPageOf`).
     var artPage: String {
         switch self {
-        case .home, .discover, .live, .search, .favourites: return "browse"
+        case .home, .movies, .series, .anime, .collections, .discover, .live, .search, .favourites: return "browse"
         default: return "other"
         }
     }
@@ -41,6 +45,10 @@ enum Place: String, CaseIterable, Identifiable {
         switch self {
         case .account: return L("You")
         case .home: return L("Home")
+        case .movies: return L("Movies")
+        case .series: return L("Series")
+        case .anime: return L("Anime")
+        case .collections: return L("Collections")
         case .discover: return L("Discover")
         case .live: return L("Live TV")
         case .search: return L("Search")
@@ -58,6 +66,10 @@ enum Place: String, CaseIterable, Identifiable {
         switch self {
         case .account: return "person.crop.circle"
         case .home: return "house"
+        case .movies: return "film"
+        case .series: return "tv"
+        case .anime: return "sparkles.tv"
+        case .collections: return "square.stack"
         case .discover: return "safari"
         case .live: return "play.tv"
         case .search: return "magnifyingglass"
@@ -83,6 +95,8 @@ struct MainView: View {
     @State private var liveView: Item?
     @State private var paths: [Place: NavigationPath] = [:]
     @FocusState private var railFocus: Place?
+    /// When focus was last on the top bar, which tells coming up from the page from moving along it.
+    @State private var barLeft = Date.distantPast
     /// What a card's menu asked to play, from any page.
     @State private var choice: VersionChoice?
     /// Screenshot mode only: the player's loading splash, for the title it would load.
@@ -120,6 +134,7 @@ struct MainView: View {
 
             NavigationStack(path: path(place)) {
                 page(place)
+                    .belowTopBar()
                     .css("page-body")
                     .cssPage(place.cssName)
                     .artPage(place.artPage)
@@ -141,7 +156,6 @@ struct MainView: View {
                 Task { choice = await playChoice(for: item, session: session, mode: mode) }
             })
             .padding(.leading, Theme.railInset)
-            .padding(.top, Theme.topBarInset)
             .mask { pageEdge }
 
             if top {
@@ -265,6 +279,10 @@ struct MainView: View {
     @ViewBuilder private func page(_ place: Place) -> some View {
         switch place {
         case .home: HomeView()
+        case .movies: GlassBrowseView(kind: .movies)
+        case .series: GlassBrowseView(kind: .series)
+        case .anime: GlassBrowseView(kind: .anime)
+        case .collections: GlassCollectionsView()
         case .discover: DiscoverView()
         case .live:
             if let liveView { LiveTVView(view: liveView) } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
@@ -398,32 +416,42 @@ struct MainView: View {
     /// Live TV in the navigation: on a server with it, unless its setting hides it.
     private var liveShown: Bool { liveView != nil && prefs.liveTv != "off" }
 
+    // KodeLab: glass home. A floating glass pill of tabs between the K mark and glass circles.
     private var topTabs: some View {
-        HStack(spacing: Theme.px(6)) {
-            BrandLogo(height: Theme.px(22))
-                .css("brand-logo")
-                .frame(height: Theme.px(22))
-            // The places centred between the logo and Settings and you: every place named where they
-            // fit, else only the one you're on, the rest by their icons.
-            Spacer(minLength: Theme.px(12))
-            ViewThatFits(in: .horizontal) {
-                places(named: true)
-                places(named: false)
+        ZStack {
+            HStack(spacing: 14) {
+                KodeLabNavMark(height: 28)
+                    .css("brand-logo")
+                Spacer()
+                HStack(spacing: 14) {
+                    moreMenu
+                    tab(.settings)
+                    tab(.account)
+                }
+                .css("top-tabs-end")
             }
+            HStack(spacing: 4) {
+                ForEach(Place.tabs) { tab($0) }
+                Rectangle().fill(.white.opacity(0.2)).frame(width: 1.5, height: 24).padding(.horizontal, 8)
+                tab(.search)
+            }
+            .padding(6)
+            .background(GlassBar(shape: Capsule()))
+            .fixedSize()
             .css("top-tabs-pages")
-            .layoutPriority(1)
-            Spacer(minLength: Theme.px(12))
-            HStack(spacing: Theme.px(6)) {
-                tab(.settings)
-                tab(.account)
-            }
-            .css("top-tabs-end")
         }
         .css("top-tabs")
-        .padding(.horizontal, Theme.px(40))
-        .padding(.top, Theme.px(16))
+        // Up from the page lands on the tab you're on, wherever below it you were.
+        .onChange(of: railFocus) { old, new in
+            if new == nil { barLeft = Date() }
+            guard old == nil, let new, Date().timeIntervalSince(barLeft) > 0.4 else { return }
+            let here: Place = Place.more.contains(place) ? .discover : place
+            if new != here { railFocus = here }
+        }
+        .padding(.horizontal, Theme.railInset + pageInset)
+        .padding(.top, 24)
         // Never wider than the screen, which would push every page off its edges.
-        .frame(width: UIScreen.main.bounds.width, height: Theme.topBarInset, alignment: .topLeading)
+        .frame(width: UIScreen.main.bounds.width, height: Theme.topBarInset, alignment: .top)
         .focusSection()
         // Down goes to the page, should the focus engine find nothing straight below a tab.
         .onMoveCommand { direction in
@@ -437,16 +465,24 @@ struct MainView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
-    private func places(named: Bool) -> some View {
-        HStack(spacing: Theme.px(2)) {
-            ForEach(Place.main.filter { $0 != .live || liveShown }) { tab($0, named: named || $0 == place) }
+    /// The places without a tab of their own.
+    private var moreMenu: some View {
+        Menu {
+            ForEach(Place.more.filter { $0 != .live || liveShown }) { item in
+                Button {
+                    if item == place { paths[item] = NavigationPath() }
+                    place = item
+                } label: { Label(item.name, systemImage: item.icon) }
+            }
+        } label: {
+            Image(systemName: "ellipsis")
         }
-        .padding(Theme.px(4))
-        .background(GlassBackground(shape: Capsule(), fill: Color(white: 17 / 255).opacity(0.85)))
-        .fixedSize()
+        .buttonStyle(GlassPillStyle(circle: true, solid: Place.more.contains(place), height: 54, size: 21))
+        .focused($railFocus, equals: .discover)
+        .accessibilityLabel(L("More"))
     }
 
-    private func tab(_ item: Place, named: Bool = true) -> some View {
+    private func tab(_ item: Place) -> some View {
         Button {
             // You opens Who's watching?, as the Android app's menu opens its user picker; Account
             // stays in Settings.
@@ -454,7 +490,7 @@ struct MainView: View {
             if item == place { paths[item] = NavigationPath() }
             place = item
         } label: {
-            TopTab(item: item, current: item == place, named: named, avatar: avatarURL)
+            TopTab(item: item, current: item == place, avatar: avatarURL)
         }
         .buttonStyle(RailButtonStyle())
         .focused($railFocus, equals: item)
@@ -464,7 +500,7 @@ struct MainView: View {
 
     private var rail: some View {
         VStack(alignment: .leading, spacing: Theme.px(4)) {
-            BrandLogo(height: Theme.px(32))
+            KodeLabNavMark(height: Theme.px(24)) // KodeLab: branding. The K mark, in the logo's frame.
                 .css("brand-logo")
                 .frame(width: Theme.px(24), height: Theme.px(32))
                 .padding(.horizontal, Theme.px(14))
@@ -611,47 +647,59 @@ private struct RailEntry: View {
     }
 }
 
-/// One tab across the top: its icon and name in a pill, the current one filled, the focused one ringed.
+/// KodeLab: glass home. One tab: its name, solid white with dark text on the page you're on, brighter
+/// glass and lifted under focus. Settings and you are glass circles.
 private struct TopTab: View {
     @Environment(\.isFocused) private var focused
-    /// A `color` Custom CSS sets on the tab, over the tab's own.
-    @Environment(\.cssStyle) private var css
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let item: Place
     let current: Bool
-    var named = true
     let avatar: URL?
 
+    private var circle: Bool { item == .account || item == .settings }
+
     var body: some View {
-        HStack(spacing: Theme.px(8)) {
+        Group {
             if item == .account {
                 AsyncImage(url: avatar) { phase in
                     if case .success(let image) = phase {
                         image.resizable().aspectRatio(contentMode: .fill)
                     } else {
-                        Image(systemName: "person.crop.circle.fill").resizable()
+                        Image(systemName: "person.fill").font(.system(size: 22))
                     }
                 }
-                .frame(width: Theme.px(22), height: Theme.px(22))
-                .css("avatar", clip: Theme.px(11))
+                .frame(width: 54, height: 54)
+                .clipShape(Circle())
+            } else if circle {
+                Image(systemName: item.icon).font(.system(size: 22, weight: .medium)).frame(width: 54, height: 54)
+            } else if item == .search {
+                Image(systemName: item.icon).font(.system(size: 21, weight: .semibold)).frame(width: 54, height: 44)
             } else {
-                Image(systemName: item.icon).font(.system(size: Theme.px(14), weight: current ? .semibold : .regular))
-                if item != .settings && named {
-                    Text(item.name).font(Theme.font(Theme.sm, .medium)).lineLimit(1).fixedSize()
-                }
+                Text(item.name).font(.system(size: 22, weight: .semibold)).lineLimit(1).fixedSize()
+                    .padding(.horizontal, 24).frame(height: 44)
             }
         }
-        .padding(.horizontal, item == .account || item == .settings || !named ? Theme.px(10) : Theme.px(12))
-        .frame(height: Theme.px(36))
-        .foregroundStyle(css.color.map { Color(style: $0) } ?? (current || focused ? Color.white : Theme.gray400))
-        .background(Capsule().fill(Color.white.opacity(current ? 0.14 : 0)))
+        .foregroundStyle(white ? Color.black : Color.white.opacity(focused || current ? 1 : 0.82))
+        .background {
+            if white {
+                Capsule().fill(.white)
+            } else if circle {
+                GlassPane(shape: Capsule(), fill: 0.1)
+            } else {
+                Capsule().fill(.white.opacity(focused ? 0.24 : 0))
+            }
+        }
+        // Where the remote is: a white rim just outside, whichever tab you're on.
         .overlay {
-            if focused {
-                Capsule()
-                    .strokeBorder(Theme.ring, lineWidth: Theme.ringWidth)
-                    .padding(-(Theme.ringWidth + Theme.ringOffset))
-            }
+            if focused { Capsule().strokeBorder(.white.opacity(0.9), lineWidth: 2.5).padding(circle || white ? -6 : 0) }
         }
+        .scaleEffect(focused && !reduceMotion ? 1.07 : 1)
+        .shadow(color: .black.opacity(focused ? 0.35 : 0), radius: 12, y: 5)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: focused)
+        .accessibilityLabel(item.name)
     }
+
+    private var white: Bool { current && item != .account || focused && item == .settings }
 }
 
 /// A place whose page comes in a later build.

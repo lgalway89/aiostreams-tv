@@ -12,10 +12,11 @@ enum Theme {
 
     /// The docked rail's width, which pages start beside and the hero's art runs under; nothing
     /// with the tabs across the top (Navigation: Top bar).
-    /// With the top bar, a margin, so pages line up with its logo rather than meeting the screen's edge.
-    static var railInset: CGFloat { UserDefaults.standard.string(forKey: "interface.tvNavigation") == "top" ? px(32) : px(80) }
+    /// With the top bar there is none, and pages keep their own margin (pageInset): the system drops a
+    /// margin narrower than its safe area when it lays out the page. KodeLab: glass home
+    static var railInset: CGFloat { UserDefaults.standard.string(forKey: "interface.tvNavigation") == "top" ? 0 : px(80) }
     /// The tabs' height across the top, which pages start below.
-    static var topBarInset: CGFloat { UserDefaults.standard.string(forKey: "interface.tvNavigation") == "top" ? px(64) : 0 }
+    static var topBarInset: CGFloat { UserDefaults.standard.string(forKey: "interface.tvNavigation") == "top" ? px(68) : 0 } // KodeLab: glass home
 
     // The web app's colours come from its theme variables (packages/ui/theme.css): the Theme
     // settings set them first, and Custom CSS on `:root` over those, as on the web.

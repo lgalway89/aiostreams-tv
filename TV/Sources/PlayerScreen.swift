@@ -47,6 +47,7 @@ struct PlayerScreen: View {
         }
         .task {
             guard model == nil else { return }
+            SleepTimer.shared.playerOpened() // KodeLab: sleep timer
             if let existing {
                 model = existing
                 TVPictureInPicture.shared.restored()
@@ -193,6 +194,7 @@ struct PlayerScreen: View {
     }
 
     private func finish() {
+        SleepTimer.shared.playerClosed() // KodeLab: sleep timer
         // Leaving a watch party's title sits it out, staying in the party.
         if let entry = model?.request.partyEntry { PartyFollow.shared.leftPlayer(entry) }
         model?.stop()
@@ -233,11 +235,11 @@ enum UnattendedPlays {
 }
 
 private enum PlayerFocus: Hashable {
-    case surface, bar, play, back, forward, tracks, audio, chapters, speed, fit, skip, next, keepWatching, stop, sync, episodes, stats, pip
+    case surface, bar, play, back, forward, tracks, audio, chapters, speed, fit, skip, next, keepWatching, stop, sync, episodes, stats, pip, sleep
 }
 
 private enum PlayerPanel: Hashable {
-    case tracks, audio, chapters, speed, sync, episodes
+    case tracks, audio, chapters, speed, sync, episodes, sleep
 }
 
 private struct PlayerChrome: View {
@@ -254,6 +256,7 @@ private struct PlayerChrome: View {
 
     @EnvironmentObject private var session: Session
     @EnvironmentObject private var prefs: Preferences
+    @ObservedObject private var sleep = SleepTimer.shared // KodeLab: sleep timer
     /// The segment a skip button is offered for.
     @State private var offer: MediaSegment?
     /// The first seconds of an offered segment, when its button shows over hidden controls.
@@ -493,9 +496,10 @@ private struct PlayerChrome: View {
                         upNextCard(next)
                     } else if skipShown, let offer {
                         Button { skip(offer) } label: {
-                            Label(skipLabel(offer.type), systemImage: "forward.end.fill")
+                            // KodeLab: autoskip, title-case label and the glass capsule style.
+                            Label(L(kodelabSkipTitle(offer.type)), systemImage: "forward.end.fill")
                         }
-                        .buttonStyle(SkipStyle())
+                        .buttonStyle(KodeLabSkipStyle())
                         .focused($focus, equals: .skip)
                         .css("skip-segment", ["data-type": offer.type], focused: focus == .skip)
                         .transition(.opacity)
@@ -542,6 +546,8 @@ private struct PlayerChrome: View {
         // At the end, the next episode plays on where Jellyfin's autoplay is on.
         .onChange(of: model.finished) { _, done in
             guard done else { return }
+            // KodeLab: sleep timer, set to stop after this one.
+            if sleep.choice == .endOfTitle { return close() }
             // In a watch party, the group moves on to its next title, or stops.
             if let entry = model.request.partyEntry, model.party != nil {
                 WatchParty.shared.request(["type": "NextItem", "playlistItemId": entry])
@@ -564,6 +570,15 @@ private struct PlayerChrome: View {
         .onChange(of: upNextDue) { _, due in if !due { upNextDismissed = false } }
         .onChange(of: askingStill) { _, asking in if asking { focus = .keepWatching } }
         .onAppear { countdownLeft = prefs.nextCountdown }
+        // KodeLab: sleep timer. While the next episode is being found, it waits for that to end.
+        .onChange(of: sleep.phase == .due && finding == nil, initial: true) { _, due in
+            guard due else { return }
+            sleep.set(.off)
+            close()
+        }
+        .onChange(of: sleep.phase) { _, phase in
+            if phase == .lastMinute { show(L("Sleep timer: stopping in 1 minute"), seconds: 10) }
+        }
         // Counts down while the offer shows and the video plays, then plays on.
         .task(id: counting) {
             guard counting else { return }
@@ -639,6 +654,12 @@ private struct PlayerChrome: View {
                             .css("player-time")
                             .font(Theme.font(Theme.sm))
                             .foregroundStyle(Theme.gray400)
+                    }
+                    // KodeLab: sleep timer
+                    if let note = sleepNote {
+                        Label(note, systemImage: "moon.zzz.fill")
+                            .font(Theme.font(Theme.sm))
+                            .foregroundStyle(Theme.gray200)
                     }
                 }
                 .monospacedDigit()
@@ -741,6 +762,12 @@ private struct PlayerChrome: View {
                         .focused($focus, equals: .speed)
                         .css("player-button", ["data-name": "speed"], focused: focus == .speed)
                 }
+                // KodeLab: sleep timer
+                Button { open(.sleep) } label: { Image(systemName: sleep.choice == .off ? "moon.zzz" : "moon.zzz.fill") }
+                    .buttonStyle(ControlIconStyle())
+                    .focused($focus, equals: .sleep)
+                    .accessibilityLabel(L("Sleep timer"))
+                    .css("player-button", ["data-name": "sleep"], focused: focus == .sleep)
                 Button {
                     let all = PlayerModel.Fit.allCases
                     model.setFit(all[(all.firstIndex(of: model.fit)! + 1) % all.count])
@@ -834,7 +861,15 @@ private struct PlayerChrome: View {
 
     private var upNextDue: Bool { model.started && (promptAt.map { model.position >= $0 } ?? false) }
     private var upNextShown: Bool { upNextDue && !upNextDismissed && !askingStill && !playingOn && finding == nil }
-    private var counting: Bool { upNextShown && prefs.autoplayNext && !model.paused }
+    // KodeLab: sleep timer, "End of episode" leaves the offer up without its countdown.
+    private var counting: Bool { upNextShown && prefs.autoplayNext && !model.paused && sleep.choice != .endOfTitle }
+
+    /// When the sleep timer stops the video, or nil with it off.
+    private var sleepNote: String? {
+        if let endsAt = sleep.endsAt { return L("Stops at %@", prefs.time(endsAt)) }
+        guard sleep.choice == .endOfTitle else { return nil }
+        return model.request.item.isEpisode ? L("Stops after this episode") : L("Stops after this title")
+    }
 
     private var skipShown: Bool {
         guard let offer, inside?.id == offer.id else { return false }
@@ -849,7 +884,8 @@ private struct PlayerChrome: View {
         offerFresh = false
         offer = nil
         guard let segment, !model.scrubbing, model.scrubTarget == nil else { return }
-        switch prefs.segmentAction(segment.type) {
+        // KodeLab: autoskip, the device-local switch skips Intro and Recap; else the synced setting.
+        switch kodelabSegmentAction(type: segment.type, synced: prefs.segmentAction(segment.type), autoSkip: KodeLabAutoSkip.enabled) {
         case "skip":
             // Credits before the next episode's offer are left to it.
             if segment.type == "Outro" && endsEpisode(segment) && promptAt != nil { return }
@@ -890,11 +926,11 @@ private struct PlayerChrome: View {
         return [5, 10, 15, 30, 45, 60, 75, 90].contains(seconds) ? "\(name).\(seconds)" : name
     }
 
-    private func show(_ text: String) {
+    private func show(_ text: String, seconds: Double = 3) {
         notice = text
         noticeTask?.cancel()
         noticeTask = Task {
-            try? await Task.sleep(for: .seconds(3))
+            try? await Task.sleep(for: .seconds(seconds))
             if !Task.isCancelled { notice = nil }
         }
     }
@@ -1055,6 +1091,7 @@ private struct PlayerChrome: View {
         case .speed: focus = .speed
         case .sync: focus = .sync
         case .episodes: focus = .episodes
+        case .sleep: focus = .sleep
         case nil: break
         }
         wake()
@@ -1249,6 +1286,7 @@ private struct PlayerPanelView: View {
     let done: () -> Void
     @State private var episodes: [Item] = []
     @EnvironmentObject private var prefs: Preferences
+    @ObservedObject private var sleep = SleepTimer.shared // KodeLab: sleep timer
     /// Subtitles in other languages, which List only my languages keeps under More languages.
     @State private var allLanguages = false
     /// Where focus lands as the panel opens: the row that's on. Pressing the button that opens it
@@ -1277,6 +1315,7 @@ private struct PlayerPanelView: View {
         case .sync: return ("player-menu-page", "timing")
         case .chapters: return ("dialog", "chapters")
         case .episodes: return ("dialog", "episodes")
+        case .sleep: return ("player-menu", "sleep")
         }
     }
 
@@ -1327,6 +1366,20 @@ private struct PlayerPanelView: View {
                             row(value == 1 ? L("Normal") : String(format: "%g×", value), on: abs(model.speed - value) < 0.01) {
                                 model.setSpeed(value)
                             }
+                        }
+                    }
+                case .sleep: // KodeLab: sleep timer
+                    group(L("Sleep timer")) {
+                        row(L("Off"), on: sleep.choice == .off) { sleep.set(.off); done() }
+                        ForEach(sleepLengths, id: \.self) { minutes in
+                            row(L("%ld minutes", minutes), on: sleep.choice == .minutes(minutes)) {
+                                sleep.set(.minutes(minutes))
+                                done()
+                            }
+                        }
+                        if !model.isLive {
+                            row(model.request.item.isEpisode ? L("End of episode") : L("End of this title"),
+                                on: sleep.choice == .endOfTitle) { sleep.set(.endOfTitle); done() }
                         }
                     }
                 case .sync:

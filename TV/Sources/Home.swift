@@ -41,6 +41,7 @@ struct HomeView: View {
     @State private var resume: [Item] = []
     @State private var nextUp: [Item] = []
     private var nextUpIds: Set<String> { Set(nextUp.map(\.id)) }
+    @ObservedObject private var continueStore = ContinueStore.shared // KodeLab: continue (view filter only)
     /// Episodes of shows you follow airing soon (Jellyfin's Shows/Upcoming), as the web app's row.
     @State private var upcoming: [Item] = []
     @Environment(\.openRoute) private var openRoute
@@ -65,40 +66,75 @@ struct HomeView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     HeroCarousel(items: hero, play: play, followed: followed ?? hero.first,
                                  height: prefs.heroMode == "corner" ? Theme.px(360) : Theme.px(456))
-                    ScrollView { rows }
+                    ScrollView { rows(toTop: {}) }
                         .css("hero-rows")
                         .edgeToEdge()
                 }
             } else {
-                ScrollView { rows }
-                    .edgeToEdge()
+                // KodeLab: glass home. Focus coming back up into the hero shows all of it again.
+                ScrollViewReader { proxy in
+                    ScrollView { rows(toTop: { scrollToHero(proxy) }) }
+                        .edgeToEdge()
+                }
             }
         }
+        .surprisePicker(isPresented: $surprising) // KodeLab: glass home
         .environment(\.cardFocused, { item in if following { followed = item } })
         .task { if libraries.isEmpty && hero.isEmpty { await load() } }
+        // KodeLab: continue, hidden titles belong to the signed-in account (server and user), never shared
+        .task(id: "\(session.client?.base.host ?? "")|\(session.userId ?? "")") {
+            ContinueStore.shared.use(account: session.userId == nil ? "" : "\(session.client?.base.host ?? "")|\(session.userId ?? "")")
+        }
         .refreshOnReturn { await load() }
         .reloadOnWatchChange { await load() }
         .playFlow($choice) { Task { await load() } }
+        .kodelabContinueSource(prefs.flag("mergeNextUp", true) ? mergeRows(resume, nextUp) : resume) // KodeLab: continue
     }
 
-    private var rows: some View {
-            LazyVStack(alignment: .leading, spacing: Theme.px(40)) {
+    // KodeLab: glass home
+    @State private var surprising = false
+    /// How many times Home has loaded; the hero's own favourite marks last until the next.
+    @State private var loads = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// The library of streaming services, which the hero's glass bar shows in place of a row.
+    private var servicesRow: HomeRow? {
+        guard !hero.isEmpty, !following else { return nil }
+        let folders = libraries.filter { $0.library?.collectionType == "boxsets" }
+        return glassServicesIndex(folders.map { $0.items.map(\.name) }).map { folders[$0] }
+    }
+
+    private func scrollToHero(_ proxy: ScrollViewProxy) {
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(60))
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.35)) { proxy.scrollTo("kodelab-hero", anchor: .top) }
+        }
+    }
+
+    private func rows(toTop: @escaping () -> Void) -> some View {
+            let services = servicesRow
+            return LazyVStack(alignment: .leading, spacing: Theme.px(30)) {
                 if !hero.isEmpty && !following {
-                    HeroCarousel(items: hero, play: play)
+                    HeroCarousel(items: hero, play: play, height: 1080 - Theme.topBarInset - GlassHome.peek,
+                                 services: services?.items ?? [], surprising: $surprising, toTop: toTop, loads: loads)
+                        .id("kodelab-hero")
                         // Rows sit just under it.
-                        .padding(.bottom, -Theme.px(32))
+                        .padding(.bottom, -Theme.px(22))
                 } else {
                     Color.clear.frame(height: Theme.px(16))
                 }
+                // KodeLab: Surprise Me sits in the hero; on its own only where there turns out to be none.
+                if (hero.isEmpty && loads > 0) || following { SurpriseButton(presenting: $surprising).pagePadding().frame(maxWidth: .infinity, alignment: .leading).focusSection() }
                 // With "Merge continue watching and next up" on, one row holds both, as the web app's.
                 let merging = prefs.flag("mergeNextUp", true)
-                let continuing = merging ? mergeRows(resume, nextUp) : resume
+                let continuing = continueStore.visible(merging ? mergeRows(resume, nextUp) : resume) // KodeLab: continue
+                let newEpisodes = continueStore.newEpisodeIds(nextUp) // KodeLab: continue
                 if !continuing.isEmpty {
                     // Activity is in the rail, so the row needs no button of its own.
-                    WideRow(title: L("Continue watching"), items: continuing, nextUp: nextUpIds, play: play) { EmptyView() }
+                    WideRow(title: L("Continue watching"), items: continuing, nextUp: nextUpIds, newEpisodes: newEpisodes, play: play) { EmptyView() }
                 }
                 if !merging && !nextUp.isEmpty {
-                    WideRow(id: "next-up", title: L("Next up"), items: nextUp, nextUp: nextUpIds, play: play) { EmptyView() }
+                    WideRow(id: "next-up", title: L("Next up"), items: nextUp, nextUp: nextUpIds, newEpisodes: newEpisodes, play: play) { EmptyView() }
                 }
                 if !channels.isEmpty && prefs.liveTv == "home" {
                     LiveRow(channels: channels, airing: airing, play: playChannel) {
@@ -112,8 +148,13 @@ struct HomeView: View {
                     // Nothing to play yet, so a card opens its show.
                     WideRow(id: "upcoming", title: L("Upcoming"), items: upcoming, upcoming: true, play: openShow) { EmptyView() }
                 }
-                ForEach(libraries) { row in
-                    ItemRow(row: row)
+                ForEach(libraries.filter { $0.id != services?.id }) { row in
+                    // KodeLab: Top 10 rows. A Top 10 catalog, by its name, gets ranked numerals.
+                    if top10Kind(rowName: row.title) != nil {
+                        Top10Row(title: row.title, items: row.items, rowId: row.id)
+                    } else {
+                        ItemRow(row: row)
+                    }
                 }
                 if loading && hero.isEmpty && libraries.isEmpty {
                     ProgressView().frame(maxWidth: .infinity).padding(.top, Theme.px(200))
@@ -180,7 +221,7 @@ struct HomeView: View {
         guard let client = session.client, let userId = session.userId else { return }
         loading = true
         error = nil
-        defer { loading = false }
+        defer { loading = false; loads += 1 }
         // Each row on its own, as it arrives: one the server is slow with (Upcoming asks the addons
         // for what's to come) used to hold back every row below it, the libraries included.
         // Assigning only on change keeps SwiftUI's views (and the focused card) in place on a refresh.
@@ -244,7 +285,8 @@ struct HomeView: View {
             let rows = homeRows(heads, onHome: onHome)
             if !sameRows(rows, libraries) { libraries = rows }
             let picks = heroPicks(views: views, heads: heads, onHome: onHome, client: client)
-            if hero.isEmpty || picks.map(\.id) != hero.map(\.id) { hero = picks }
+            // KodeLab: glass home. Whole titles, as a favourite or watched mark may have changed.
+            if picks != hero { hero = picks }
         } catch let failure as JellyfinError where failure.status == 401 {
             session.expired()
         } catch {
@@ -330,7 +372,7 @@ struct HomeView: View {
 
 // MARK: - Hero
 
-private enum HeroAction: Hashable { case play, info, next, previous }
+private enum HeroAction: Hashable { case play, add, info, surprise, next, previous }
 
 /// One title at a time over the top of Home, turning every 9 seconds while nothing in it has focus.
 /// Right past its last button turns to the next title; left past its first, to the one before.
@@ -341,9 +383,25 @@ struct HeroCarousel: View {
     /// The focused card's title, which the hero shows instead of rotating (Hero: follows the card).
     var followed: Item? = nil
     var height: CGFloat = HeroCarousel.height
+    // KodeLab: glass home
+    /// The streaming services in the glass bar along the bottom.
+    var services: [Item] = []
+    /// Surprise Me's picker, open or not; the hero holds still behind it.
+    var surprising: Binding<Bool>? = nil
+    /// Focus came into the hero from the rows below.
+    var toTop: () -> Void = {}
+    /// Goes up as Home loads again.
+    var loads = 0
+    /// The services' tiles with focus: one, or none.
+    @State private var tiles: Set<String> = []
+    /// Favourites changed from the hero, by title, until Home loads again.
+    @State private var favourites: [String: Bool] = [:]
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var index = 0
     @FocusState private var focus: HeroAction?
+    /// Play has had the focus the app opens with.
+    @MainActor private static var greeted = false
     /// When the hero last turned, as the new title's details take a moment to take focus.
     @State private var turnedAt = Date.distantPast
 
@@ -364,6 +422,11 @@ struct HeroCarousel: View {
                 .id(item.id)
                 .transition(.opacity)
             if items.count > 1 && followed == nil { dots }
+            if !services.isEmpty {
+                GlassServicesBar(services: services, width: UIScreen.main.bounds.width - edge * 2, focused: tileFocused)
+                    .padding(.leading, edge)
+                    .padding(.bottom, GlassHome.railBottom)
+            }
         }
         .frame(height: height + Theme.topBarInset)
         .frame(maxWidth: .infinity)
@@ -373,29 +436,66 @@ struct HeroCarousel: View {
         .padding(.leading, -Theme.railInset)
         .clipped()
         .padding(.top, -Theme.topBarInset)
-        .animation(.easeInOut(duration: 0.6), value: index)
-        .task(id: "\(index)-\(focus == nil)") {
-            guard focus == nil, items.count > 1, followed == nil else { return }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.8), value: index)
+        .task(id: "\(index)-\(focus == nil)-\(tiles.isEmpty)-\(surprising?.wrappedValue == true)") {
+            guard focus == nil, tiles.isEmpty, surprising?.wrappedValue != true, items.count > 1, followed == nil else { return }
             try? await Task.sleep(for: .seconds(prefs.heroSeconds))
-            guard !Task.isCancelled, focus == nil else { return }
+            guard !Task.isCancelled, focus == nil, tiles.isEmpty else { return }
             index = (index + 1) % items.count
         }
+        // The next title's art is fetched ahead, so it is there when the hero turns.
+        .task(id: "\(index)-\(items.first?.id ?? "")") {
+            guard items.count > 1, followed == nil,
+                  let next = session.client?.backdrop(items[(index + 1) % items.count], height: 2160) else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            if !Task.isCancelled { _ = try? await URLSession.shared.data(from: next) }
+        }
         .onChange(of: items.map(\.id)) { _, _ in index = 0 }
+        // The app opens on Play: what's under way can load first, and would keep the focus it took.
+        .task {
+            // Tried until it holds, as the page is still filling in; for a few seconds at most.
+            for _ in 0..<12 where !Self.greeted && followed == nil {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { return }
+                if focus != nil || !tiles.isEmpty { Self.greeted = true } else { focus = firstButton }
+            }
+            if !Task.isCancelled { Self.greeted = true }
+        }
+        .onChange(of: loads) { _, _ in favourites = [:] }
         // Background from artwork: the hero's title, turning with it.
         .washed(by: item)
         // Right past More info, or left past the first button, focus lands on a slip beside them,
         // which turns the hero and hands focus back; a press can't skip the button it lands on.
-        .onChange(of: focus) { _, now in
+        .onChange(of: focus) { before, now in
+            if before == nil, now != nil { toTop() }
             guard now == .next || now == .previous else { return }
             // Right after a turn, the new details are still arriving and focus can fall on a slip
             // by itself, which isn't a press: it goes to the new title's first button instead.
-            if Date().timeIntervalSince(turnedAt) < 0.8 {
-                settle(on: items[index].playable ? .play : .info)
+            // Longer than the fade, as the old title's buttons go only when it ends.
+            if Date().timeIntervalSince(turnedAt) < 1.2 {
+                settle(on: firstButton)
+                return
+            }
+            // Coming in from the menu or the services bar isn't a turn: the nearest button takes it.
+            if before == nil {
+                settle(on: now == .previous ? firstButton : lastButton)
                 return
             }
             index = now == .next ? (index + 1) % items.count : (index - 1 + items.count) % items.count
             turnedAt = Date()
-            settle(on: now == .next ? (items[index].playable ? .play : .info) : .info)
+            settle(on: now == .next ? firstButton : lastButton)
+        }
+    }
+
+    private var firstButton: HeroAction { item.playable ? .play : .add }
+    private var lastButton: HeroAction { surprising == nil ? .info : .surprise }
+
+    private func tileFocused(_ id: String, _ on: Bool) {
+        if on {
+            tiles.insert(id)
+            toTop()
+        } else {
+            tiles.remove(id)
         }
     }
 
@@ -407,8 +507,13 @@ struct HeroCarousel: View {
         }
     }
 
-    /// Over the background from artwork, the art fades out rather than under the page's colour.
-    private var overArtwork: Bool { prefs.artPages.contains("browse") }
+    // KodeLab: glass home. The side margin everything in the hero lines up with.
+    private var edge: CGFloat { Theme.railInset + pageInset }
+
+    /// Room under the details for the services bar, or for the hero's own edge.
+    private var floor: CGFloat {
+        services.isEmpty ? Theme.px(56) : GlassHome.railBottom + GlassHome.railHeight + 26
+    }
 
     /// A narrow, invisible stop beside the buttons that turns the hero when focus reaches it.
     private func slip(_ action: HeroAction, enabled: Bool) -> some View {
@@ -418,116 +523,117 @@ struct HeroCarousel: View {
             .focused($focus, equals: action)
     }
 
-    /// The backdrop sits right, no wider than 2.6 times its height, fading in from the left.
+    /// KodeLab: glass home. The art fills the hero and melts into the page's colour at the bottom.
     private var backdrop: some View {
-        GeometryReader { geometry in
-            let width = min(geometry.size.width, height * 2.6)
-            RemoteImage(url: session.client?.backdrop(item, height: 1080))
-                .css("hero-backdrop")
-                .frame(width: width, height: height)
-                .mask(
-                    LinearGradient(
-                        stops: [.init(color: .clear, location: 0), .init(color: .black, location: Theme.px(192) / width)],
-                        startPoint: .start,
-                        endPoint: .end
-                    )
+        RemoteImage(url: session.client?.backdrop(item, height: 2160), empty: .clear)
+            .css("hero-backdrop")
+            .mask(
+                LinearGradient(
+                    stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.62), .init(color: .clear, location: 0.97)],
+                    startPoint: .top, endPoint: .bottom
                 )
-                // Over the artwork, it fades out downwards and towards the details too.
-                .mask(
-                    LinearGradient(
-                        stops: overArtwork
-                            ? [.init(color: .clear, location: 0), .init(color: .black, location: 0.5)]
-                            : [.init(color: .black, location: 0), .init(color: .black, location: 1)],
-                        startPoint: .bottom,
-                        endPoint: .top
-                    )
-                )
-                .mask(
-                    LinearGradient(
-                        stops: overArtwork
-                            ? [.init(color: .clear, location: 0), .init(color: .black, location: 0.6)]
-                            : [.init(color: .black, location: 0), .init(color: .black, location: 1)],
-                        startPoint: .start,
-                        endPoint: .end
-                    )
-                )
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .id(item.id)
-                .transition(.opacity)
-        }
+            )
+            .id(item.id)
+            .transition(.opacity)
     }
 
+    /// Dark enough behind the words to read over any art, clear everywhere else.
     private var shade: some View {
-        ZStack(alignment: .bottom) {
-            if !overArtwork {
+        ZStack {
             LinearGradient(
-                stops: [
-                    .init(color: Theme.background, location: 0),
-                    .init(color: Theme.background.opacity(0.7), location: 0.35),
-                    .init(color: .clear, location: 1),
-                ],
-                startPoint: .start,
-                endPoint: .end
+                stops: [.init(color: .black.opacity(0.35), location: 0), .init(color: .clear, location: 0.16),
+                        .init(color: .clear, location: 0.44), .init(color: .black.opacity(0.3), location: 0.68),
+                        .init(color: .black.opacity(0.5), location: 1)],
+                startPoint: .top, endPoint: .bottom
+            )
+            .css("hero-shade", ["data-name": "bottom"])
+            EllipticalGradient(
+                stops: [.init(color: .black.opacity(0.6), location: 0), .init(color: .black.opacity(0.25), location: 0.55), .init(color: .clear, location: 1)],
+                center: UnitPoint(x: 0, y: 0.8), startRadiusFraction: 0, endRadiusFraction: 0.62
             )
             .css("hero-shade", ["data-name": "side"])
-            LinearGradient(
-                stops: [
-                    .init(color: Theme.background, location: 0),
-                    .init(color: Theme.background.opacity(0.6), location: 0.5),
-                    .init(color: .clear, location: 1),
-                ],
-                startPoint: .bottom,
-                endPoint: .top
-            )
-            .frame(height: height * 2 / 3)
-            .css("hero-shade", ["data-name": "bottom"])
-            }
         }
+        // Gone by the hero's bottom edge, so no line shows between it and the rows below.
+        .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.78), .init(color: .clear, location: 1)],
+                             startPoint: .top, endPoint: .bottom))
         .allowsHitTesting(false)
     }
 
+    private func isFavourite(_ item: Item) -> Bool { favourites[item.id] ?? item.userData?.isFavorite ?? false }
+
+    private func toggleFavourite(_ item: Item) {
+        guard let client = session.client, let userId = session.userId else { return }
+        let on = !isFavourite(item)
+        favourites[item.id] = on
+        Task {
+            do {
+                try await client.call(on ? "POST" : "DELETE", "/UserFavoriteItems/\(item.id)", ["userId": userId])
+            } catch {
+                favourites[item.id] = !on
+            }
+        }
+    }
+
     private var details: some View {
-        VStack(alignment: .leading, spacing: Theme.px(16)) {
-            TitleLogo(item: item, maxHeight: Theme.px(112), maxWidth: Theme.px(384), titleSize: 48)
+        VStack(alignment: .leading, spacing: Theme.px(12)) {
+            TitleLogo(item: item, maxHeight: Theme.px(88), maxWidth: Theme.px(296), titleSize: 42)
                 .css("hero-logo")
             HeroMeta(item: item)
                 .css("hero-meta")
+                .frame(maxWidth: Theme.px(768), alignment: .leading)
             if let overview = item.overview, !overview.isEmpty {
                 Text(overview)
                     .css("hero-overview")
-                    .font(Theme.font(Theme.base))
+                    .font(Theme.font(15))
                     .foregroundStyle(Theme.gray300)
                     .lineLimit(3)
-                    .frame(maxWidth: Theme.px(672), alignment: .leading)
+                    .frame(maxWidth: Theme.px(470), alignment: .leading)
             }
-            HStack(spacing: Theme.px(8)) {
+            HStack(spacing: 16) {
                 // Always there, so the buttons never shift; it takes focus only past the first title.
                 slip(.previous, enabled: items.count > 1 && followed == nil && index > 0)
                 if item.playable {
                     Button { play(item) } label: {
                         Label(L("Play"), systemImage: "play.fill")
                     }
-                    .buttonStyle(PrimaryPillStyle())
+                    .buttonStyle(GlassPillStyle(solid: true))
                     .focused($focus, equals: .play)
                     .css("hero-action", ["data-name": "play"], focused: focus == .play)
                 }
-                NavigationLink(value: Route.item(item)) {
-                    Label(L("More info"), systemImage: "info.circle")
+                Button { toggleFavourite(item) } label: {
+                    Image(systemName: isFavourite(item) ? "checkmark" : "plus")
                 }
-                .buttonStyle(item.playable ? AnyButtonStyle(SecondaryPillStyle()) : AnyButtonStyle(PrimaryPillStyle()))
+                .buttonStyle(GlassPillStyle(circle: true))
+                .focused($focus, equals: .add)
+                .accessibilityLabel(isFavourite(item) ? L("Remove favourite") : L("Add favourite"))
+                NavigationLink(value: Route.item(item)) {
+                    Image(systemName: "info")
+                }
+                .buttonStyle(GlassPillStyle(circle: true))
                 .focused($focus, equals: .info)
+                .accessibilityLabel(L("More info"))
                 .css("hero-action", ["data-name": "info"], focused: focus == .info)
+                if let surprising {
+                    Button { surprising.wrappedValue = true } label: {
+                        Label(L("Surprise Me"), systemImage: "dice")
+                    }
+                    .buttonStyle(GlassPillStyle())
+                    .focused($focus, equals: .surprise)
+                    .accessibilityHint(L("Opens a genre picker and shows a random title"))
+                }
                 slip(.next, enabled: items.count > 1 && followed == nil)
             }
             .css("hero-actions")
             // The left slip and its gap sit out past the edge, keeping the buttons under the title.
-            .padding(.leading, -Theme.px(16))
+            .padding(.leading, -(Theme.px(8) + 16))
+            // As wide as the screen, so a press up from any service, or down from any tab, lands here.
+            .frame(maxWidth: .infinity, alignment: .leading)
             .focusSection()
         }
-        .frame(maxWidth: Theme.px(768), alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .css("hero-content")
-        .padding(.leading, Theme.railInset + pageInset)
-        .padding(.bottom, Theme.px(56))
+        .padding(.leading, edge)
+        .padding(.bottom, floor)
     }
 
     private var dots: some View {
@@ -535,13 +641,13 @@ struct HeroCarousel: View {
             ForEach(items.indices, id: \.self) { at in
                 Capsule()
                     .fill(at == index ? Color.white : Color.white.opacity(0.35))
-                    .frame(width: at == index ? Theme.px(24) : Theme.px(6), height: Theme.px(6))
+                    .frame(width: at == index ? 34 : 18, height: 5)
                     .css("hero-dot", ["data-current": cssFlag(at == index)], index: at + 1, count: items.count)
             }
         }
         .css("hero-dots")
-        .padding(.trailing, Theme.px(16))
-        .padding(.bottom, Theme.px(56))
+        .padding(.trailing, edge)
+        .padding(.bottom, floor + 24)
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
 }
@@ -629,13 +735,14 @@ struct WideRow<Action: View>: View {
     var upcoming = false
     /// Next up's episodes, whose menus offer to drop their show.
     var nextUp: Set<String> = []
+    var newEpisodes: Set<String> = [] // KodeLab: continue (New episode tag)
     let play: (Item) -> Void
     @ViewBuilder let action: () -> Action
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.px(12)) {
             HStack {
-                Text(title).css("media-row-title").font(Theme.font(Theme.xl, .semibold))
+                Text(title).css("media-row-title").font(Theme.font(Theme.lg, .semibold))
                 Spacer()
                 action().css("media-row-action")
             }
@@ -644,7 +751,8 @@ struct WideRow<Action: View>: View {
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: Theme.px(16)) {
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                        WideCard(item: item, upcoming: upcoming, offerDrop: nextUp.contains(item.id)) { play(item) }
+                        WideCard(item: item, upcoming: upcoming, offerDrop: nextUp.contains(item.id),
+                                 newEpisode: newEpisodes.contains(item.id)) { play(item) } // KodeLab: continue
                             .css("media-row-item", index: index + 1, count: items.count)
                     }
                 }
@@ -658,7 +766,7 @@ struct WideRow<Action: View>: View {
     }
 }
 
-/// A 304 × 171 still with how far it got, its name and time left, and the episode or year under it.
+/// A 208 × 117 still with how far it got, its name and time left, and the episode or year under it.
 struct WideCard: View {
     @Environment(\.cardFocused) private var cardFocused
     @EnvironmentObject private var session: Session
@@ -669,13 +777,16 @@ struct WideCard: View {
     var upcoming = false
     /// Its menu offers Drop show, as Next up's episodes' do.
     var offerDrop = false
+    var newEpisode = false // KodeLab: continue (New episode tag)
     let action: () -> Void
 
     private var airs: Date? { upcoming ? parseDate(item.premiereDate) : nil }
     /// Spoiler blur: an episode not started, until it has focus.
     private var hidden: Bool { prefs.blurSpoilers && item.unstarted && !focused }
 
-    static let size = CGSize(width: Theme.px(304), height: Theme.px(171))
+    static let size = CGSize(width: Theme.px(208), height: Theme.px(117)) // KodeLab: glass home, five or so across
+    /// An episode's, on its show's page, with room for what happens in it.
+    static let large = CGSize(width: Theme.px(304), height: Theme.px(171))
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.px(8)) {
@@ -697,6 +808,7 @@ struct WideCard: View {
                                     .padding(Theme.px(8))
                             }
                         }
+                        .overlay(alignment: .topLeading) { if newEpisode && airs == nil { NewEpisodeTag() } } // KodeLab: continue
                     if let progress = item.userData?.playedPercentage, progress > 0, item.userData?.played != true {
                         GeometryReader { geometry in
                             ZStack(alignment: .leading) {
@@ -767,7 +879,7 @@ struct LiveRow<Action: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.px(12)) {
             HStack {
-                Text(L("Live TV")).font(Theme.font(Theme.xl, .semibold))
+                Text(L("Live TV")).font(Theme.font(Theme.lg, .semibold))
                 Spacer()
                 action()
             }

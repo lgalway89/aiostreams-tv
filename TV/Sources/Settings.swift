@@ -50,7 +50,8 @@ final class Preferences: ObservableObject {
     /// where nothing is set; an earlier "1" was everywhere.
     var artPages: [String] {
         let all = ["item", "browse", "other"]
-        guard let raw = custom["artBackground"] else { return ["item"] }
+        // KodeLab: glass home. Unset, Home and the browse pages take the title's colour too.
+        guard let raw = custom["artBackground"] else { return ["item", "browse"] }
         if raw == "1" { return all }
         let parts = raw.split(separator: ",").map(String.init)
         return all.filter(parts.contains)
@@ -58,7 +59,7 @@ final class Preferences: ObservableObject {
 
     func setArtPages(_ pages: [String]) {
         let ordered = ["item", "browse", "other"].filter(pages.contains)
-        let value = ordered == ["item"] ? nil : ordered.isEmpty ? "none" : ordered.joined(separator: ",")
+        let value = ordered == ["item", "browse"] ? nil : ordered.isEmpty ? "none" : ordered.joined(separator: ",")
         set("artBackground", value, fallback: "")
     }
     func flag(_ key: String, _ fallback: Bool) -> Bool { custom[key].map { $0 == "1" } ?? fallback }
@@ -500,7 +501,10 @@ struct SettingsView: View {
     @State private var donating = false
     /// The server has Live TV, which its setting only shows with.
     @State private var hasLiveTv = false
+    @AppStorage(KodeLabAutoSkip.key) private var kodelabAutoSkip = false // KodeLab: autoskip, device-local switch
     @FocusState private var tab: SettingsPage?
+    @ObservedObject private var continueStore = ContinueStore.shared // KodeLab: continue
+    @State private var showingHidden = false // KodeLab: continue
 
     /// You in the navigation opens Account; Settings opens Playback.
     init(start: SettingsPage = .playback) {
@@ -570,6 +574,11 @@ struct SettingsView: View {
         .fullScreenCover(isPresented: $donating) {
             DonatePanel { donating = false }
                 .presentationBackground(.clear)
+        }
+        // KodeLab: continue
+        .fullScreenCover(isPresented: $showingHidden) {
+            HiddenTitlesView { showingHidden = false }
+                .environmentObject(session)
         }
     }
 
@@ -654,6 +663,18 @@ struct SettingsView: View {
                 synced(L("Ask if you are still watching"), key: "stillWatching", fallback: "3",
                        options: [(L("Never"), "0")] + [2, 3, 4, 5, 8].map { (L("After %ld episodes", $0), String($0)) })
                 note(L("The next episode plays in the version that matches the one you're watching. Where none does, the first plays, or with that off, the versions are listed. Back hides the offer."))
+            }
+            // KodeLab: the one KodeLab section, holding every KodeLab row. All device-local, never synced.
+            section(L("KodeLab"), note: L("Kept on this Apple TV.")) {
+                // KodeLab: autoskip, a device-local switch over the synced Intros and Recaps settings above.
+                row(L("Auto skip intro & recap"), value: kodelabAutoSkip ? L("On") : L("Off")) { kodelabAutoSkip.toggle() }
+                note(L("On, intros and recaps your server or the file marks are skipped by themselves, whatever Intros and Recaps say above. Credits, previews and ads keep their settings."))
+                // KodeLab: continue. Watch progress is never changed.
+                row(L("Hide titles untouched for 30 days"), value: continueStore.hideStale ? L("On") : L("Off")) {
+                    continueStore.hideStale.toggle()
+                }
+                row(L("Hidden from Continue watching (%ld)", continueStore.hidden.count), value: "") { showingHidden = true }
+                note(L("Hiding only tidies Continue watching on this Apple TV. It never changes your watch progress."))
             }
         case .player:
             section(L("Controls"), note: L("Kept on this Apple TV.")) {

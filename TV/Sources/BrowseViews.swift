@@ -19,6 +19,7 @@ extension View {
                 case .playlist(let playlist): PlaylistView(playlist: playlist).cssPage("playlists").artPage("other")
                 }
             }
+            .belowTopBar()
             .toolbar(.hidden, for: .navigationBar)
         }
     }
@@ -52,11 +53,22 @@ func openingGenre(_ client: JellyfinClient, userId: String, view: Item) async ->
 let pageMargin = Theme.px(40)
 
 /// Room beside the rail for a focused card's ring, drawn just outside the card.
-let pageInset = Theme.px(8)
+/// With the top bar, the margin that lines a page up with its logo.
+var pageInset: CGFloat { Theme.topBarInset > 0 ? pageMargin : Theme.px(8) }
 
 extension View {
     /// A page's edges: 8 px off the rail, which a focused card's ring needs, and 40 px on the far side.
     func pagePadding() -> some View { padding(.leading, pageInset).padding(.trailing, pageMargin) }
+
+    /// KodeLab: glass home. A page takes the whole screen and starts below the top bar, so its art can
+    /// run up behind the bar; a page kept below it from outside has its art cut off there.
+    @ViewBuilder func belowTopBar() -> some View {
+        if Theme.topBarInset > 0 {
+            padding(.top, Theme.topBarInset).ignoresSafeArea()
+        } else {
+            self
+        }
+    }
 
     /// The web app draws a TV's pages edge to edge. A scroll view otherwise insets its content
     /// by tvOS's TV-safe margins, even inside a screen that ignores them.
@@ -100,7 +112,7 @@ struct ItemRow: View {
         VStack(alignment: .leading, spacing: Theme.px(12)) {
             Text(row.title)
                 .css("media-row-title")
-                .font(Theme.font(Theme.xl, .semibold))
+                .font(Theme.font(Theme.lg, .semibold))
                 .pagePadding()
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: Theme.px(16)) {
@@ -128,11 +140,13 @@ struct ItemRow: View {
 
 /// The last card in a library's row, the size of its posters, that opens the library.
 struct SeeAllCard: View {
+    @EnvironmentObject private var prefs: Preferences
     let library: Item
     var wide = false
 
     private var size: CGSize {
-        wide ? WideCard.size : CGSize(width: Theme.px(168), height: Theme.px(252))
+        let width = PosterLink.width(prefs.posterSize)
+        return wide ? WideCard.size : CGSize(width: width, height: width * 1.5)
     }
 
     var body: some View {
@@ -204,19 +218,22 @@ struct PosterLink: View {
     var fill = false
     /// Opens into a card preview when focus rests on it (Settings > Interface > Card previews).
     var previews = false
+    /// KodeLab: glass home. A width of the page's own, in place of the Poster size setting's.
+    var cardWidth: CGFloat? = nil
     @State private var opened = false
 
     /// A poster's width at the web app's Poster size: small, medium or large.
     static func width(_ size: String) -> CGFloat {
-        Theme.px(size == "small" ? 136 : size == "large" ? 200 : 168)
+        Theme.px(size == "small" ? 100 : size == "large" ? 152 : 119) // KodeLab: glass home, nine across at medium
     }
 
     private var stillWide: Bool { wide || item.isEpisode }
     /// The card's shape where it isn't a still: the row's landscape, else its own art's.
     private var shape: Item.CardShape { landscape ? .landscape : item.cardShape }
     private var size: CGSize {
-        let width = Self.width(prefs.posterSize)
-        let base = stillWide || shape == .landscape ? WideCard.size
+        let width = cardWidth ?? Self.width(prefs.posterSize)
+        let base = stillWide || shape == .landscape
+            ? cardWidth.map { CGSize(width: $0, height: ($0 * 9 / 16).rounded()) } ?? WideCard.size
             : CGSize(width: width, height: shape == .square ? width : width * 1.5)
         // Opened, the card is as tall as the poster and as wide as a 16:9 picture that tall.
         return opened ? CGSize(width: base.height * 16 / 9, height: base.height) : base
@@ -245,6 +262,10 @@ struct PosterLink: View {
         previews && prefs.cardPreviews && (item.type == "Movie" || item.isSeries || item.isEpisode)
     }
 
+    // KodeLab: tiles, a Streaming Services folder with a known brand draws as Crystal glass; any
+    // other card, and an unknown service (its own collection art), is unchanged.
+    private var crystal: ServiceStyle? { item.isFolder ? serviceStyle(for: item.name) : nil }
+
     private var imageURL: URL? {
         guard let client = session.client else { return nil }
         return stillWide ? client.still(item, height: Int(size.height * 2))
@@ -257,6 +278,8 @@ struct PosterLink: View {
                 ZStack(alignment: .topTrailing) {
                     if opened {
                         CardPreview(item: item, size: size)
+                    } else if let crystal { // KodeLab: tiles, a known service's folder is Crystal glass
+                        GlassServiceTile(style: crystal, radius: crystalRadius).frame(width: fill ? nil : size.width, height: fill ? nil : size.height)
                     } else if fill {
                         RemoteImage(url: imageURL).css("artwork")
                     } else {
@@ -296,7 +319,7 @@ struct PosterLink: View {
                 .cardFrame(fill ? nil : size)
                 .css(cssName + "-image", clip: Theme.px(8))
             }
-            .buttonStyle(CardStyle())
+            .buttonStyle(KodeLabCardStyle(crystal: crystal != nil)) // KodeLab: tiles, CardStyle plus the focus lift on Crystal tiles
             .focused($focused)
             .onChange(of: focused) { _, on in
                 if on { cardFocused(item) }
@@ -351,6 +374,8 @@ private extension View {
 /// An image that fills its frame, with a plain card while it loads or where there is none.
 struct RemoteImage: View {
     let url: URL?
+    /// What shows until the picture is here.
+    var empty: Color = Theme.gray900
 
     var body: some View {
         // Takes exactly the frame it's given and clips the picture to it; a filling image would
@@ -362,7 +387,7 @@ struct RemoteImage: View {
                     case .success(let image):
                         image.resizable().aspectRatio(contentMode: .fill)
                     default:
-                        Rectangle().fill(Theme.gray900)
+                        Rectangle().fill(empty)
                     }
                 }
             }
@@ -389,19 +414,20 @@ private struct RefreshOnReturn: ViewModifier {
     }
 }
 
-/// Posters in rows of six, which a page of items shows.
+/// Posters in rows, which a page of items shows.
 struct PosterGrid: View {
     @EnvironmentObject private var prefs: Preferences
     let items: [Item]
     var onLast: (() -> Void)? = nil
-    /// As many columns as fit, rather than six, for a page that may be narrower than the screen.
+    /// Columns that fit whatever width it is given, for a page that may be narrower than the screen.
     var fitting = false
 
     private var columns: [GridItem] {
         let size = PosterLink.width(prefs.posterSize)
         if fitting { return [GridItem(.adaptive(minimum: size, maximum: size), spacing: Theme.px(16))] }
-        // Six across at the usual size; as many as the page held at it otherwise.
-        let count = Int((Theme.px(168) * 6 + Theme.px(16) * 5 + Theme.px(16)) / (size + Theme.px(16)))
+        // KodeLab: glass home. As many as the page holds.
+        let room = 1920 - Theme.railInset - pageInset - pageMargin
+        let count = Int((room + Theme.px(16)) / (size + Theme.px(16)))
         return Array(repeating: GridItem(.fixed(size), spacing: Theme.px(16)), count: max(count, 1))
     }
 
@@ -409,14 +435,14 @@ struct PosterGrid: View {
     private var landscape: Bool { Item.landscape(items) }
 
     /// Landscape cards across the page, as many as the web app's grid at a large screen for the
-    /// poster size (components/media/media-row.tsx GRID_COLUMNS): five, four or three. The columns
+    /// poster size (components/media/media-row.tsx GRID_COLUMNS), and one more: six, five or four. The columns
     /// share whatever width the page gives the grid, which is less than the screen beside the rail.
     private var wideColumns: [GridItem] {
         if fitting {
             let size = WideCard.size.width
             return [GridItem(.adaptive(minimum: size, maximum: size), spacing: Theme.px(16))]
         }
-        let count = prefs.posterSize == "small" ? 5 : prefs.posterSize == "large" ? 3 : 4
+        let count = prefs.posterSize == "small" ? 6 : prefs.posterSize == "large" ? 4 : 5
         return Array(repeating: GridItem(.flexible(), spacing: Theme.px(16), alignment: .top), count: count)
     }
 
@@ -801,11 +827,45 @@ struct LibraryView: View {
     @State private var loading = false
     @State private var started = false
 
+    @State private var collection: Item?
+    @State private var selectedSource: String?
+    @State private var ready = false
+    @State private var revision = 0
+
+    private var sources: [CollectionSource] {
+        view.type == "BoxSet" ? (collection?.aiostreams?.sources ?? []) : []
+    }
+    private var source: CollectionSource? { sources.first { $0.id == selectedSource } }
+    private var queryKey: String {
+        "\(selectedSource ?? "")|\(filter?.rawValue ?? "")|\(sort.rawValue)|\(descending)"
+    }
+
     private static let page = 60
 
     var body: some View {
         ScrollView {
             PageTitle(text: view.name ?? L("Library"))
+            if !sources.isEmpty {
+                ScrollView(.horizontal) {
+                    HStack(spacing: Theme.px(8)) {
+                        if collection?.aiostreams?.showAll != false {
+                            Button(L("All")) { selectedSource = nil }
+                                .buttonStyle(SoftPillStyle(selected: selectedSource == nil))
+                                .css("genre-pill", ["data-selected": cssFlag(selectedSource == nil)])
+                        }
+                        ForEach(sources) { part in
+                            Button(part.name) { selectedSource = part.id }
+                                .buttonStyle(SoftPillStyle(selected: selectedSource == part.id))
+                                .css("genre-pill", ["data-selected": cssFlag(selectedSource == part.id)])
+                        }
+                    }
+                    .css("genre-pills")
+                    .pagePadding()
+                    .padding(.vertical, Theme.px(8))
+                }
+                .scrollClipDisabled()
+                .focusSection()
+            }
             SortFilterBar(filters: session.isStock ? ItemFilter.allCases : [.unplayed], filter: $filter,
                           sorts: session.isStock ? SortKey.allCases : [], sort: $sort, descending: $descending)
             PosterGrid(items: items) { Task { await more() } }
@@ -818,15 +878,26 @@ struct LibraryView: View {
         .task {
             guard !started, let client = session.client, let userId = session.userId else { return }
             started = true
+            // Folder-list responses omit sources; load the full collection first.
+            if view.type == "BoxSet" {
+                collection = try? await client.get("/Users/\(userId)/Items/\(view.id)")
+                if collection?.aiostreams?.showAll == false {
+                    selectedSource = sources.first?.id
+                }
+            }
             genre = await openingGenre(client, userId: userId, view: view)
-            await more()
+            ready = true
+            await reload()
         }
-        .onChange(of: "\(filter?.rawValue ?? "")|\(sort.rawValue)|\(descending)") { _, _ in
-            Task { await reload() }
+        .task(id: queryKey) {
+            guard ready else { return }
+            await reload()
         }
     }
 
     private func reload() async {
+        revision += 1
+        loading = false
         items = []
         total = Int.max
         await more()
@@ -835,20 +906,23 @@ struct LibraryView: View {
     private func more() async {
         guard !loading, items.count < total, let client = session.client, let userId = session.userId else { return }
         loading = true
-        defer { loading = false }
+        let requestRevision = revision
+        defer { if requestRevision == revision { loading = false } }
         let result: ItemsResult? = try? await client.get("/Items", [
             "userId": userId,
-            "ParentId": view.id,
+            "ParentId": source?.id ?? view.id,
             "StartIndex": String(items.count),
             "Limit": String(Self.page),
-            "IncludeItemTypes": view.type == "BoxSet" ? nil : libraryTypes(view),
-            "GenreIds": genre,
+            "IncludeItemTypes": source.map { $0.collectionType == "movies" ? "Movie" : ($0.collectionType == "tvshows" ? "Series" : "Movie,Series") } ?? (sources.isEmpty ? (view.type == "BoxSet" ? nil : libraryTypes(view)) : "Movie,Series"),
+            "GenreIds": source == nil ? genre : nil,
+            "Genres": source?.genre,
             "Recursive": "true",
             "EnableTotalRecordCount": "true",
             "Filters": filter?.jellyfin,
             "SortBy": session.isStock ? sort.fields : nil,
             "SortOrder": session.isStock ? (descending ? "Descending" : "Ascending") : nil,
         ])
+        guard requestRevision == revision, !Task.isCancelled else { return }
         let page = result?.items ?? []
         items.append(contentsOf: page.filter { new in !items.contains { $0.id == new.id } })
         total = page.isEmpty ? items.count : (result?.totalRecordCount ?? Int.max)
@@ -912,6 +986,8 @@ struct SearchView: View {
     @State private var term = ""
     @State private var results: [Item] = []
     @State private var searching = false
+    @State private var recent: [String] = [] // KodeLab: recent searches
+    @Environment(\.cardFocused) private var cardFocused
     /// How far in from the left the search keeps its content, which the grid keyboard makes wide.
     @State private var leadingInset: CGFloat = 0
 
@@ -928,10 +1004,35 @@ struct SearchView: View {
         .searchable(text: $term, prompt: L("Movies, shows and channels"))
         .playFlow($choice)
         .task(id: term) { await search() }
+        // KodeLab: recent searches. Going down to a poster says the search was the one wanted.
+        .environment(\.cardFocused) { item in
+            noteSearch()
+            cardFocused(item)
+        }
+        .onAppear { recent = RecentSearches.load(account) }
+    }
+
+    private var account: String {
+        session.userId.map { "\(session.client?.base.host ?? "")|\($0)" } ?? ""
+    }
+
+    private func noteSearch() {
+        guard !results.isEmpty else { return }
+        let next = recentSearches(adding: term, to: recent)
+        guard next != recent else { return }
+        recent = next
+        RecentSearches.save(next, account)
     }
 
     private func grid(in edges: Edge.Set) -> some View {
         ScrollView {
+            // KodeLab: recent searches
+            if term.isEmpty && !recent.isEmpty {
+                RecentSearchRow(terms: recent, pick: { term = $0 }) {
+                    recent = []
+                    RecentSearches.save([], account)
+                }
+            }
             // Live TV channels the search finds (server v2.38), which play rather than open a page.
             let channels = prefs.liveTv == "off" ? [] : results.filter(\.isChannel)
             if !channels.isEmpty {
@@ -942,6 +1043,7 @@ struct SearchView: View {
                             ForEach(channels) { channel in
                                 ChannelCard(channel: channel, airing: nil) {
                                     RecentChannels.note(channel.id)
+                                    noteSearch() // KodeLab: recent searches
                                     choice = VersionChoice(item: channel, startMs: nil, mode: .straight)
                                 }
                             }
