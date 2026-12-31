@@ -16,6 +16,11 @@ struct AIOStreamsTVApp: App {
         AppLog.info("app", "started \(AppInfo.version) on \(AppInfo.deviceModel) tvOS \(UIDevice.current.systemVersion)")
     }
 
+    /// Who is signed in and where ("<server host>|<user id>"), or empty for nobody.
+    private var continueAccount: String {
+        session.userId.map { "\(session.client?.base.host ?? "")|\($0)" } ?? ""
+    }
+
     var body: some Scene {
         WindowGroup {
             Group {
@@ -37,6 +42,9 @@ struct AIOStreamsTVApp: App {
             .environmentObject(prefs)
             .environmentObject(wash)
             .preferredColorScheme(.dark)
+            // KodeLab: continue. Here rather than on Home, so a change of person or server clears the
+            // last list whichever page they start on.
+            .onChange(of: continueAccount, initial: true) { _, account in ContinueStore.shared.use(account: account) }
             // Screenshot mode only: the demo server's sign-in.
             .task { await DemoMode.start(session) }
             // From Top Shelf: a title's page, or playing it.

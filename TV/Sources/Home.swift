@@ -81,10 +81,6 @@ struct HomeView: View {
         .surprisePicker(isPresented: $surprising) // KodeLab: glass home
         .environment(\.cardFocused, { item in if following { followed = item } })
         .task { if libraries.isEmpty && hero.isEmpty { await load() } }
-        // KodeLab: continue, hidden titles belong to the signed-in account (server and user), never shared
-        .task(id: "\(session.client?.base.host ?? "")|\(session.userId ?? "")") {
-            ContinueStore.shared.use(account: session.userId == nil ? "" : "\(session.client?.base.host ?? "")|\(session.userId ?? "")")
-        }
         .refreshOnReturn { await load() }
         .reloadOnWatchChange { await load() }
         .playFlow($choice) { Task { await load() } }
