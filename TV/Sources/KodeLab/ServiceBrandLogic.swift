@@ -54,6 +54,9 @@ private let serviceStyles: [String: ServiceStyle] = [
     "criterion": ServiceStyle(display: "Criterion", hex: offWhite, weight: "bold"),
     "fubo": ServiceStyle(display: "Fubo", hex: offWhite, weight: "heavy"),
     "sling": ServiceStyle(display: "Sling", hex: 0x0A7BFF, weight: "heavy"),
+    "bbc iplayer": ServiceStyle(display: "BBC iPlayer", hex: offWhite, weight: "bold"),
+    "itvx": ServiceStyle(display: "ITVX", hex: offWhite, weight: "black"),
+    "channel 4": ServiceStyle(display: "Channel 4", hex: offWhite, weight: "black"),
     "sky": ServiceStyle(display: "Sky", hex: 0x4D8DFF, weight: "bold"),
     "philo": ServiceStyle(display: "Philo", hex: 0x8F6BFF, weight: "bold"),              // from 6C3CE9
     // Off-white (no single verified colour) so

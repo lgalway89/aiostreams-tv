@@ -286,7 +286,8 @@ struct PosterLink: View {
 
     // KodeLab: tiles, a Streaming Services folder with a known brand draws as Crystal glass; any
     // other card, and an unknown service (its own collection art), is unchanged.
-    private var crystal: ServiceStyle? { item.isFolder ? serviceStyle(for: item.name) : nil }
+    // AIO LG: a service that comes with its own artwork tile shows that; glass is for one without.
+    private var crystal: ServiceStyle? { item.isFolder && imageURL == nil ? serviceStyle(for: item.name) : nil }
 
     private var imageURL: URL? {
         guard let client = session.client else { return nil }
