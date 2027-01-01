@@ -144,7 +144,7 @@ struct MatchCard: View {
                 }
             VStack(alignment: .leading, spacing: Theme.px(2)) {
                 Text(event.title).font(Theme.font(15, .semibold)).lineLimit(1)
-                Text([event.league.name, event.session, "\(event.day), \(event.time)"].compactMap { $0 }.joined(separator: " · "))
+                Text([event.league.name, event.session == event.league.name ? nil : event.session, "\(event.day), \(event.time)"].compactMap { $0 }.joined(separator: " · "))
                     .font(Theme.font(13)).foregroundStyle(Theme.gray400).lineLimit(1)
             }
             .padding(.horizontal, Theme.px(2))
@@ -162,12 +162,7 @@ struct MatchCard: View {
                     middle
                     side(away)
                 } else {
-                    VStack(spacing: Theme.px(4)) {
-                        Text(event.session ?? "").font(Theme.font(Theme.lg, .bold))
-                        Text(event.title).font(Theme.font(Theme.sm)).foregroundStyle(Theme.gray400)
-                    }
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity)
+                    OccasionFace(event: event)
                 }
             }
             .padding(.horizontal, Theme.px(12))
@@ -207,5 +202,34 @@ struct MatchCard: View {
             Text(team.short).font(Theme.font(Theme.sm, .semibold)).lineLimit(1)
         }
         .frame(maxWidth: .infinity)
+    }
+}
+
+/// An event without two sides: its logo, or what it is in words.
+private struct OccasionFace: View {
+    let event: SportsEvent
+    @State private var logo: UIImage?
+
+    var body: some View {
+        Group {
+            if let logo {
+                Image(uiImage: logo)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: Theme.px(190), maxHeight: Theme.px(80))
+                    .padding(.bottom, Theme.px(14))
+            } else {
+                VStack(spacing: Theme.px(4)) {
+                    Text(event.session ?? "").font(Theme.font(Theme.lg, .bold))
+                    Text(event.title).font(Theme.font(Theme.sm)).foregroundStyle(Theme.gray400)
+                }
+                .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .task(id: event.logo) {
+            guard let path = event.logo else { logo = nil; return }
+            logo = await SportsStore.shared.logo(path)
+        }
     }
 }

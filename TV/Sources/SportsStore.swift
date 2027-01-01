@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 // LG build: the Sports tab's data, from sports-hub on the AIOStreams server's own machine.
 
@@ -26,6 +27,8 @@ struct SportsEvent: Decodable, Hashable, Identifiable {
     var title: String
     /// A Formula 1 session, such as Qualifying.
     var session: String?
+    /// The service's path to a competition's or show's logo, where there aren't two sides.
+    var logo: String?
     var home: SportsTeam?
     var away: SportsTeam?
     /// UK time and day, worked out by the service so both apps agree.
@@ -158,7 +161,23 @@ final class SportsStore: ObservableObject {
         }
     }
 
+    private var logos: [String: UIImage] = [:]
+
+    /// A logo the service named, kept until the app closes.
+    func logo(_ path: String) async -> UIImage? {
+        if let kept = logos[path] { return kept }
+        let root = "/api/v1/"
+        guard path.hasPrefix(root), let data = try? await send("GET", String(path.dropFirst(root.count)), []),
+              let image = await UIImage(data: data)?.byPreparingForDisplay() else { return nil }
+        logos[path] = image
+        return image
+    }
+
     private func ask<T: Decodable>(_ method: String, _ path: String, _ query: [URLQueryItem]) async throws -> T {
+        try JSONDecoder().decode(T.self, from: await send(method, path, query))
+    }
+
+    private func send(_ method: String, _ path: String, _ query: [URLQueryItem]) async throws -> Data {
         guard let host, let userId, let address = await Self.address(of: host) else { throw URLError(.cannotFindHost) }
         var components = URLComponents()
         components.scheme = "http"
@@ -171,7 +190,7 @@ final class SportsStore: ObservableObject {
         request.httpMethod = method
         let (data, response) = try await session.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-        return try JSONDecoder().decode(T.self, from: data)
+        return data
     }
 
     /// The server's IPv4 address, looked up each time as it differs at home and over Tailscale.
