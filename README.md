@@ -55,6 +55,13 @@ It follows the design of the official Android and desktop apps, which are a web 
 └──────────────────────────────┘
 ```
 
+## Glass look
+
+The Apple TV app's glass home, Movies and Series pages, services bar and sleep timer come from KodeLab's
+[aiostreams-glass-tvos](https://github.com/Encrypted02/aiostreams-glass-tvos) (AGPL-3.0, December 2026), merged
+and changed here in January 2027: Sports and Live TV in the menu, no anime page, service logos read from the
+server, and this fork's own icon. Its code is mostly in `TV/Sources/KodeLab/`. It is not KodeLab's to support.
+
 ## Getting an IPA
 
 You need macOS to build it; this repository has no prebuilt binary. Either:

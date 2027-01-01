@@ -12,7 +12,17 @@ struct UserData: Decodable, Hashable {
     var lastPlayedDate: String?
 }
 
+struct CollectionSource: Decodable, Hashable, Identifiable {
+    var id: String
+    var name: String
+    var genre: String?
+    var collectionType: String?
+}
+
 struct ItemExtension: Decodable, Hashable {
+    var sources: [CollectionSource]?
+    var showAll: Bool?
+    var layout: String?
     var genreRequired: Bool?
     /// When the show an episode belongs to was last watched, which the server adds to Next up.
     var showWatchedAt: String?
@@ -387,6 +397,14 @@ struct MediaStream: Decodable, Hashable {
     var isDefault: Bool?
     var isHearingImpaired: Bool?
     var deliveryUrl: String?
+    // KodeLab: stream badges. Optional, lenient (missing or odd values decode as nil), read only by the badges.
+    @KodeLabLenient var height: Int?
+    @KodeLabLenient var width: Int?
+    @KodeLabLenient var videoRange: String?
+    @KodeLabLenient var videoRangeType: String?
+    @KodeLabLenient var profile: String?
+    @KodeLabLenient var channelLayout: String?
+    @KodeLabLenient var channels: Int?
 }
 
 struct MediaSource: Decodable, Identifiable, Hashable {

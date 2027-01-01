@@ -9,3 +9,8 @@ tools/demo-server/demo.mp4
 tools/demo-server/__pycache__/
 native/engine/target/
 tools/demo-server/artwork/
+
+# Written by XcodeGen
+AIOStreams/Info.plist
+TV/Info.plist
+TV/TopShelf/Info.plist

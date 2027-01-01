@@ -23,21 +23,35 @@ struct WashBackground: View {
     @EnvironmentObject private var session: Session
     @EnvironmentObject private var prefs: Preferences
     @EnvironmentObject private var wash: ArtWash
+    @StateObject private var colours = GlassWash() // KodeLab: glass home
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var art: URL? {
+        wash.item.flatMap { session.client?.backdrop($0, height: 360) ?? session.client?.still($0, height: 360) }
+    }
 
     var body: some View {
         ZStack {
             Theme.background
-            if prefs.artPages.contains(wash.page), let item = wash.item {
-                RemoteImage(url: session.client?.backdrop(item, height: 360) ?? session.client?.still(item, height: 360))
-                    .blur(radius: Theme.px(40), opaque: true)
-                    .overlay(Color.black.opacity(0.4))
-                    .css("art-wash")
-                    .id(item.id)
-                    .transition(.opacity)
+            // KodeLab: glass home. The title's own colours over the whole page, fading over a second
+            // from one title to the next; the last ones stay until the next are ready.
+            if prefs.artPages.contains(wash.page) {
+                ZStack {
+                    ForEach(colours.layers) { layer in
+                        Image(uiImage: layer.image)
+                            .resizable()
+                            .interpolation(.high)
+                            .transition(.asymmetric(insertion: .opacity, removal: .identity))
+                    }
+                    // A title's page carries more text, so it sits a little darker.
+                    Color.black.opacity(wash.page == "browse" ? 0 : 0.2)
+                }
+                .css("art-wash")
+                .transition(.opacity)
             }
         }
         .css("page-background")
-        .animation(.easeOut(duration: 0.6), value: wash.item?.id)
+        .task(id: art) { await colours.show(art, animated: !reduceMotion) }
         .ignoresSafeArea()
     }
 }

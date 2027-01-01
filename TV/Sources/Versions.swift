@@ -241,6 +241,8 @@ private struct VersionCard: View {
                         ForEach(badges, id: \.self) { VersionBadgePill(badge: $0) }
                     }
                 }
+                // The server's own badges say it already; these only stand in where there are none.
+                if badges.isEmpty { StreamBadgeRow(source: source) } // KodeLab: stream badges
                 folderMarked(source.label, folder: Color(red: 0.99, green: 0.80, blue: 0.13))
                     .css("version-name")
                     .font(Theme.font(Theme.base, .medium))

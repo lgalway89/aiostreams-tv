@@ -273,7 +273,7 @@ struct DetailView: View {
                 .focusSection()
                 .css("season-pills")
             } else if let only = seasons.first {
-                Text(only.name ?? L("Episodes")).css("section-title").font(Theme.font(Theme.xl, .semibold))
+                Text(only.name ?? L("Episodes")).css("section-title").font(Theme.font(Theme.lg, .semibold)).pagePadding()
             }
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: Theme.px(16)) {
@@ -299,7 +299,7 @@ struct DetailView: View {
         let cast = Array((shown.people ?? []).filter { $0.type == "Actor" || $0.type == nil }.prefix(30))
         if !cast.isEmpty {
             VStack(alignment: .leading, spacing: Theme.px(16)) {
-                Text(L("Cast")).css("media-row-title").font(Theme.font(Theme.xl, .semibold))
+                Text(L("Cast")).css("media-row-title").font(Theme.font(Theme.lg, .semibold)).pagePadding()
                 ScrollView(.horizontal) {
                     LazyHStack(alignment: .top, spacing: Theme.px(16)) {
                         ForEach(cast) { person in
@@ -545,9 +545,9 @@ struct EpisodeCard: View {
         VStack(alignment: .leading, spacing: Theme.px(8)) {
             Button(action: action) {
                 ZStack(alignment: .bottom) {
-                    RemoteImage(url: session.client?.poster(episode, height: Int(WideCard.size.height * 2)))
+                    RemoteImage(url: session.client?.poster(episode, height: Int(WideCard.large.height * 2)))
                         .css("artwork")
-                        .frame(width: WideCard.size.width, height: WideCard.size.height)
+                        .frame(width: WideCard.large.width, height: WideCard.large.height)
                         .blur(radius: hidden ? Theme.px(12) : 0, opaque: true)
                         .animation(.easeOut(duration: 0.3), value: hidden)
                     if let progress = episode.userData?.playedPercentage, progress > 0, episode.userData?.played != true {
@@ -569,7 +569,7 @@ struct EpisodeCard: View {
                             .padding(Theme.px(8))
                     }
                 }
-                .frame(width: WideCard.size.width, height: WideCard.size.height)
+                .frame(width: WideCard.large.width, height: WideCard.large.height)
                 .css("episode-image", clip: Theme.px(12))
             }
             .buttonStyle(CardStyle(radius: Theme.px(12)))
@@ -606,7 +606,7 @@ struct EpisodeCard: View {
                 }
             }
             .padding(.horizontal, Theme.px(2))
-            .frame(width: WideCard.size.width, alignment: .leading)
+            .frame(width: WideCard.large.width, alignment: .leading)
         }
         .css("episode-card", ["data-watched": cssFlag(episode.userData?.played == true),
                               "data-in-progress": cssFlag((episode.userData?.playedPercentage ?? 0) > 0)], focused: focused)
